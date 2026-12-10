@@ -25,7 +25,7 @@ A **zero-dependency**, single-file Telegram long-polling bridge for [Antigravity
 
 ```text
 Telegram User ──▶ Bot API (long polling) ──▶ bridge.py
-                                               ├── Slash commands (/status, /timeout, /cd, /new, /use, /cancel)
+                                               ├── Slash commands (/status, /account, /usage, /context, /timeout, /cd, /new, /use, /cancel)
                                                └── AgyRunner (single-flight)
                                                      ├── agy -p ... --output-format stream-json
                                                      ├── stdout/stderr reader threads (heartbeat + conv_id)
@@ -109,8 +109,15 @@ Telegram User ──▶ Bot API (long polling) ──▶ bridge.py
 
 | Command | Description |
 |---|---|
-| `/start`, `/help` | Show active session, workspace, timeout settings, and command list |
-| `/status` | Show whether a task is running (PID, elapsed, last activity, stage, tool calls) or idle |
+| `/start`, `/help` | Show active account, session, workspace, timeout settings, and command list |
+| `/status` | Show task status (PID, elapsed, last activity, stage, tool calls), logged-in account, 5h/weekly quota, and context size |
+| `/account`, `account`, `/whoami` | Open the interactive account switcher (shows ✅ on active account, quota, context & inline buttons) |
+| `/account save [name]` | Save the current `agy` login token as a named profile (`0600` under `<data_dir>/accounts/`) |
+| `/account use <name\|email>` | Switch the active `agy` account to a saved profile |
+| `/account switch` | Toggle between saved `agy` accounts |
+| `/account remove <name>` | Remove a saved account profile |
+| `/usage`, `/quota` | Query 5-hour and weekly remaining quota with reset times |
+| `/context` | Show current conversation context token size, step count, and DB size |
 | `/new` | Clear the current conversation binding (next message starts a fresh `agy` session) |
 | `/use <conversation_id>` | Bind to an existing `agy` conversation ID |
 | `/cd <path>` | Switch the working directory for `agy` |
@@ -121,7 +128,7 @@ Telegram User ──▶ Bot API (long polling) ──▶ bridge.py
 | `/timeout reset` | Clear `/timeout` overrides and restore env/default values |
 | `/cancel` | Gracefully abort the currently running `agy` process group |
 
-Any non-command text message is forwarded to `agy -p`.
+Any non-command text message is forwarded to `agy -p`. On startup, `bridge.py` automatically registers the slash command menu with Telegram via `setMyCommands`.
 
 ---
 
@@ -132,6 +139,7 @@ Any non-command text message is forwarded to `agy -p`.
 | `TELEGRAM_BOT_TOKEN` | *(required)* | Bot token from `@BotFather` |
 | `TELEGRAM_ALLOWED_USER_IDS` | *(required)* | Comma-separated numeric Telegram user IDs |
 | `AGY_BIN` | auto (`which agy` or `~/.local/bin/agy`) | Path to the `agy` executable |
+| `AGY_DATA_DIR` | `~/.gemini/antigravity-cli` | Directory containing `agy` OAuth token, settings, and conversation DBs |
 | `AGY_DEFAULT_WORKSPACE` | `$HOME` | Initial working directory when `state.json` has none |
 | `AGY_DEFAULT_CONVERSATION_ID` | `""` | Initial conversation ID when `state.json` has none |
 | `AGY_BRIDGE_DATA_DIR` | `~/.agy-telegram-bridge` | Directory for `state.json` and `bridge.log` |

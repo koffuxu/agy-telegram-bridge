@@ -25,7 +25,7 @@
 
 ```text
 Telegram 用户 ──▶ Bot API (长轮询) ──▶ bridge.py
-                                          ├── 斜杠指令 (/status, /timeout, /cd, /new, /use, /cancel)
+                                          ├── 斜杠指令 (/status, /account, /usage, /context, /timeout, /cd, /new, /use, /cancel)
                                           └── AgyRunner (单任务并发锁)
                                                 ├── agy -p ... --output-format stream-json
                                                 ├── stdout/stderr 读取线程 (活跃心跳 + 会话落盘)
@@ -109,8 +109,15 @@ Telegram 用户 ──▶ Bot API (长轮询) ──▶ bridge.py
 
 | 指令 | 说明 |
 |---|---|
-| `/start`, `/help` | 查看当前会话、工作区、超时策略及可用指令 |
-| `/status` | 查看运行状态（执行中显示 PID、耗时、最近活跃、阶段、工具调用次数） |
+| `/start`, `/help` | 查看当前账号、会话、工作区、超时策略及可用指令 |
+| `/status` | 查看运行状态（执行中显示 PID、耗时、最近活跃、阶段、工具调用次数）、当前登录账号、5h/1w 剩余额度与 Context 大小 |
+| `/account`, `account`, `/whoami` | 打开交互式账号切换面板（当前账号带 ✅ 勾选，并展示对应配额、Context 与一键切换按钮） |
+| `/account save [name]` | 将当前登录的 `agy` 凭据保存为命名档案（`0600` 权限存于 `<data_dir>/accounts/`） |
+| `/account use <name\|email>` | 切换到指定的已保存账号 |
+| `/account switch` | 在已保存的多个 `agy` 账号之间轮换切换 |
+| `/account remove <name>` | 删除指定的已保存账号档案 |
+| `/usage`, `/quota` | 实时查询当前 5 小时和 1 周剩余额度及重置时间 |
+| `/context` | 查看当前会话的 Context token 大小、步数与数据库体积 |
 | `/new` | 重置当前会话绑定，下一条消息将创建新会话 |
 | `/use <conversation_id>` | 切换到指定的历史会话 ID |
 | `/cd <path>` | 切换 `agy` 的工作目录 |
@@ -121,7 +128,7 @@ Telegram 用户 ──▶ Bot API (长轮询) ──▶ bridge.py
 | `/timeout reset` | 清除手动覆盖，恢复环境变量/默认值 |
 | `/cancel` | 优雅中止当前正在运行的 `agy` 进程组 |
 
-直接发送任意普通文本即可向 `agy -p` 下发任务。
+直接发送任意普通文本即可向 `agy -p` 下发任务。启动时 `bridge.py` 会自动调用 Telegram `setMyCommands` 同步斜杠命令菜单。
 
 ---
 
@@ -132,6 +139,7 @@ Telegram 用户 ──▶ Bot API (长轮询) ──▶ bridge.py
 | `TELEGRAM_BOT_TOKEN` | *(必填)* | `@BotFather` 提供的 Bot Token |
 | `TELEGRAM_ALLOWED_USER_IDS` | *(必填)* | 允许使用的 Telegram 数字用户 ID（逗号分隔） |
 | `AGY_BIN` | 自动探测（`which agy` 或 `~/.local/bin/agy`） | `agy` 可执行文件路径 |
+| `AGY_DATA_DIR` | `~/.gemini/antigravity-cli` | `agy` OAuth 凭据、配置与会话数据库目录 |
 | `AGY_DEFAULT_WORKSPACE` | `$HOME` | 初始默认工作目录 |
 | `AGY_DEFAULT_CONVERSATION_ID` | `""` | 初始默认会话 ID（留空则自动新建） |
 | `AGY_BRIDGE_DATA_DIR` | `~/.agy-telegram-bridge` | `state.json` 与 `bridge.log` 存储目录 |

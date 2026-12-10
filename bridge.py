@@ -8,6 +8,7 @@ cleans up child process groups on abort, and formats Markdown responses for Tele
 
 import argparse
 from collections import deque
+from datetime import datetime, timezone
 import html
 import json
 import logging
@@ -17,6 +18,7 @@ import re
 import shlex
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -25,11 +27,12 @@ from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 import urllib.error
 import urllib.request
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 HOME = Path.home()
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_DATA_DIR = HOME / ".agy-telegram-bridge"
+DEFAULT_AGY_DATA_DIR = HOME / ".gemini" / "antigravity-cli"
 DATA_DIR = DEFAULT_DATA_DIR
 STATE_FILE = DATA_DIR / "state.json"
 LOG_FILE = DATA_DIR / "bridge.log"
@@ -41,6 +44,23 @@ DEFAULT_MAX_TIMEOUT_SECONDS = 5400
 DEFAULT_PROGRESS_DELAY_SECONDS = 15
 DEFAULT_PROGRESS_INTERVAL_SECONDS = 45
 GRACEFUL_KILL_SECONDS = 5.0
+USAGE_CACHE_TTL_SECONDS = 60.0
+
+_USAGE_CACHE_LOCK = threading.Lock()
+_USAGE_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
+BOT_COMMANDS: List[Dict[str, str]] = [
+    {"command": "status", "description": "Show session, account, quota, context & task status"},
+    {"command": "account", "description": "View, save, or switch agy accounts"},
+    {"command": "usage", "description": "Show 5-hour and weekly remaining quota"},
+    {"command": "context", "description": "Show current conversation context size"},
+    {"command": "new", "description": "Start a new conversation"},
+    {"command": "use", "description": "Switch to an existing conversation ID"},
+    {"command": "cd", "description": "Change working directory"},
+    {"command": "timeout", "description": "View or update idle/max timeout limits"},
+    {"command": "cancel", "description": "Abort the currently running task"},
+    {"command": "help", "description": "Show available commands"},
+]
 
 log = logging.getLogger("agy-telegram-bridge")
 
@@ -95,6 +115,14 @@ def resolve_agy_bin() -> str:
     if found:
         return found
     return str(HOME / ".local" / "bin" / "agy")
+
+
+def resolve_agy_data_dir() -> Path:
+    """Resolve the `agy` CLI data directory (~/.gemini/antigravity-cli by default)."""
+    raw = os.environ.get("AGY_DATA_DIR", "").strip()
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return DEFAULT_AGY_DATA_DIR
 
 
 def get_default_workspace() -> str:
@@ -177,6 +205,941 @@ def format_duration(seconds: float, zero_as_unlimited: bool = False) -> str:
     if hours > 0:
         return f"{hours}h {minutes}m" if minutes else f"{hours}h"
     return f"{minutes}m {secs}s" if secs else f"{minutes}m"
+
+
+def format_tokens(count: Optional[int]) -> str:
+    """Format a token count into a compact human-readable string."""
+    if count is None:
+        return "N/A"
+    n = max(0, int(count))
+    if n >= 1_000_000:
+        val = n / 1_000_000
+        return f"{val:.1f}M" if n % 1_000_000 >= 100_000 else f"{int(round(val))}M"
+    if n >= 1_000:
+        val = n / 1_000
+        return f"{val:.1f}k" if n < 100_000 and (n % 1_000 >= 100) else f"{int(round(val))}k"
+    return str(n)
+
+
+def format_bytes(num_bytes: Optional[int]) -> str:
+    """Format a byte count into a human-readable size string."""
+    if num_bytes is None:
+        return "N/A"
+    size = float(max(0, int(num_bytes)))
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024.0 or unit == "GB":
+            if unit == "B":
+                return f"{int(size)} B"
+            return f"{size:.1f} {unit}"
+        size /= 1024.0
+    return f"{size:.1f} GB"
+
+
+def format_quota_pct(fraction: Optional[float]) -> str:
+    """Format a 0..1 remaining fraction as a percentage string."""
+    if fraction is None:
+        return "N/A"
+    try:
+        pct = max(0.0, min(100.0, float(fraction) * 100.0))
+    except (TypeError, ValueError):
+        return "N/A"
+    if abs(pct - round(pct)) < 0.05:
+        return f"{int(round(pct))}%"
+    return f"{pct:.1f}%"
+
+
+def format_reset_time(iso_utc: str) -> str:
+    """Format an ISO-8601 UTC timestamp into local time with remaining countdown."""
+    raw = str(iso_utc or "").strip()
+    if not raw:
+        return ""
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return str(iso_utc)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    local_dt = dt.astimezone()
+    formatted = local_dt.strftime("%m-%d %H:%M")
+    delta_sec = int((dt - datetime.now(timezone.utc)).total_seconds())
+    if delta_sec > 0:
+        days, rem = divmod(delta_sec, 86400)
+        hours, rem_m = divmod(rem, 3600)
+        mins = rem_m // 60
+        if days > 0:
+            countdown = f"{days}d {hours}h"
+        elif hours > 0:
+            countdown = f"{hours}h {mins}m"
+        else:
+            countdown = f"{mins}m"
+        return f"{formatted} (in {countdown})"
+    return formatted
+
+
+_AUTH_LOG_RE = re.compile(r"applyAuthResult:\s*email=([^,\s]+),\s*authMethod=([^,\s]+)")
+
+
+def get_agy_account_info(agy_data_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Read current agy login account and configured model without touching secrets."""
+    data_dir = agy_data_dir or resolve_agy_data_dir()
+    email = ""
+    auth_method = ""
+    source = ""
+    logged_in = False
+
+    oauth_file = data_dir / "antigravity-oauth-token"
+    if oauth_file.is_file():
+        try:
+            oauth_data = json.loads(oauth_file.read_text(encoding="utf-8"))
+            if isinstance(oauth_data, dict):
+                # Never read or expose oauth_data["token"].
+                email = str(oauth_data.get("id_token_email") or "").strip()
+                auth_method = str(oauth_data.get("auth_method") or "").strip()
+                if email or auth_method:
+                    logged_in = True
+                    source = "oauth"
+        except Exception as exc:
+            log.debug("Failed to read oauth token metadata: %s", exc)
+
+    if not email:
+        log_candidates: List[Path] = []
+        cli_log = data_dir / "cli.log"
+        if cli_log.is_file():
+            log_candidates.append(cli_log)
+        log_dir = data_dir / "log"
+        if log_dir.is_dir():
+            log_candidates.extend(
+                sorted(log_dir.glob("cli-*.log"), key=lambda p: p.stat().st_mtime, reverse=True)[:3]
+            )
+        for cand in log_candidates:
+            try:
+                content = cand.read_text(encoding="utf-8", errors="replace")
+                matches = _AUTH_LOG_RE.findall(content)
+                if matches:
+                    email, auth_method = matches[-1][0].strip(), matches[-1][1].strip()
+                    logged_in = bool(email)
+                    source = "cli.log"
+                    break
+            except Exception:
+                continue
+
+    model = os.environ.get("AGY_MODEL", "").strip()
+    orchestrator: Dict[str, str] = {}
+    settings_file = data_dir / "settings.json"
+    if settings_file.is_file():
+        try:
+            settings = json.loads(settings_file.read_text(encoding="utf-8"))
+            if isinstance(settings, dict):
+                if not model:
+                    model = str(settings.get("model") or "").strip()
+                orch = settings.get("orchestrator")
+                if isinstance(orch, dict):
+                    for key in ("planner", "executor"):
+                        val = str(orch.get(key) or "").strip()
+                        if val:
+                            orchestrator[key] = val
+        except Exception as exc:
+            log.debug("Failed to read agy settings.json: %s", exc)
+
+    return {
+        "logged_in": logged_in,
+        "email": email,
+        "auth_method": auth_method,
+        "model": model,
+        "orchestrator": orchestrator,
+        "source": source,
+    }
+
+
+def format_account_summary(info: Dict[str, Any]) -> str:
+    """Format a compact single-line account summary."""
+    if not info.get("logged_in"):
+        return "Not logged in"
+    email = info.get("email") or "<unknown>"
+    method = info.get("auth_method") or ""
+    return f"{email} ({method})" if method else email
+
+
+def format_account_detail(
+    info: Dict[str, Any],
+    saved_profiles: Optional[List[Dict[str, Any]]] = None,
+) -> str:
+    """Format full account details and saved profiles for /account."""
+    lines = ["👤 **AGY Account**", ""]
+    if info.get("logged_in"):
+        lines.append(f"- Email: `{info.get('email') or '<unknown>'}`")
+        if info.get("auth_method"):
+            lines.append(f"- Auth method: `{info['auth_method']}`")
+    else:
+        lines.append("- Status: Not logged in (run `agy login` on the host)")
+
+    if info.get("model"):
+        lines.append(f"- Model: `{info['model']}`")
+    orch = info.get("orchestrator") or {}
+    if orch:
+        parts = [f"{k}: `{v}`" for k, v in orch.items()]
+        lines.append(f"- Orchestrator: {', '.join(parts)}")
+
+    if saved_profiles is not None:
+        active_email = str(info.get("email") or "").strip().lower()
+        lines.append("")
+        lines.append("**Saved profiles:**")
+        if saved_profiles:
+            for prof in saved_profiles:
+                is_active = bool(active_email and prof.get("email", "").lower() == active_email)
+                marker = " ✅" if is_active else ""
+                lines.append(f"- `{prof['name']}` → `{prof['email']}`{marker}")
+        else:
+            lines.append("- (none yet)")
+        lines.extend(
+            [
+                "",
+                "Usage:",
+                "`/account save [name]` - Save current login as a profile",
+                "`/account use <name|email>` - Switch to a saved profile",
+                "`/account switch` - Toggle between saved profiles",
+                "`/account remove <name>` - Delete a saved profile",
+            ]
+        )
+    return "\n".join(lines)
+
+
+def format_model_summary(info: Dict[str, Any], runtime_model: str = "") -> str:
+    """Format a compact single-line model summary for /status."""
+    model = (runtime_model or str(info.get("model") or "")).strip()
+    if not model:
+        return "N/A"
+    orch = info.get("orchestrator") or {}
+    if orch and (not runtime_model or "orchestrator" in model.lower()):
+        parts = [f"{k}: {v}" for k, v in orch.items()]
+        return f"{model} [{', '.join(parts)}]"
+    return model
+
+
+_ACCOUNT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+_ACCOUNT_RESERVED_NAMES = {"save", "use", "switch", "list", "remove", "rm", "del", "delete", "help"}
+
+
+def get_accounts_dir() -> Path:
+    """Return directory for saved agy account OAuth profiles."""
+    return STATE_FILE.parent / "accounts"
+
+
+def _write_secret_json_atomic(path: Path, data: Dict[str, Any]) -> None:
+    """Atomically write sensitive JSON data with 0600 permissions (and 0700 accounts dir)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.parent == get_accounts_dir():
+        try:
+            os.chmod(path.parent, 0o700)
+        except OSError:
+            pass
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def _read_oauth_json(path: Path) -> Optional[Dict[str, Any]]:
+    """Read and validate an antigravity-oauth-token JSON file."""
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if not isinstance(data.get("token"), dict):
+        return None
+    email = str(data.get("id_token_email") or "").strip()
+    if not email:
+        return None
+    return data
+
+
+def normalize_account_name(raw: str) -> Optional[str]:
+    """Validate and normalize a saved account profile name."""
+    name = str(raw or "").strip().lower()
+    if not name or name in _ACCOUNT_RESERVED_NAMES:
+        return None
+    if not _ACCOUNT_NAME_RE.match(name):
+        return None
+    return name
+
+
+def derive_default_account_name(email: str) -> str:
+    """Derive a safe default profile name from an email address."""
+    local = str(email or "").split("@", 1)[0].strip().lower()
+    cleaned = re.sub(r"[^a-z0-9._-]+", "-", local).strip("._-")
+    if not cleaned:
+        cleaned = "account"
+    cleaned = cleaned[:32].rstrip("._-") or "account"
+    if cleaned in _ACCOUNT_RESERVED_NAMES:
+        cleaned = f"{cleaned[:27]}-acct"
+    return cleaned
+
+
+def list_saved_accounts(accounts_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """List saved account profiles without exposing token secrets."""
+    target_dir = accounts_dir or get_accounts_dir()
+    if not target_dir.is_dir():
+        return []
+    profiles: List[Dict[str, Any]] = []
+    for fp in sorted(target_dir.glob("*.json"), key=lambda p: p.stem.lower()):
+        data = _read_oauth_json(fp)
+        if not data:
+            continue
+        token_obj = data.get("token") or {}
+        profiles.append(
+            {
+                "name": fp.stem,
+                "email": str(data.get("id_token_email") or "").strip(),
+                "auth_method": str(data.get("auth_method") or "").strip(),
+                "has_refresh_token": bool(token_obj.get("refresh_token")),
+                "path": str(fp),
+            }
+        )
+    return profiles
+
+
+def _find_saved_account(target: str, profiles: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Find a saved account profile by profile name or email (case-insensitive)."""
+    needle = str(target or "").strip().lower()
+    if not needle:
+        return None
+    for prof in profiles:
+        if prof["name"].lower() == needle:
+            return prof
+    for prof in profiles:
+        if prof["email"].lower() == needle:
+            return prof
+    return None
+
+
+def save_current_account_profile(
+    name: Optional[str] = None,
+    agy_data_dir: Optional[Path] = None,
+    accounts_dir: Optional[Path] = None,
+) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+    """Save the currently active agy OAuth token as a named profile."""
+    data_dir = agy_data_dir or resolve_agy_data_dir()
+    oauth_path = data_dir / "antigravity-oauth-token"
+    oauth_data = _read_oauth_json(oauth_path)
+    if not oauth_data:
+        return False, "No valid logged-in agy OAuth token file found. Run `agy login` first.", None
+
+    email = str(oauth_data.get("id_token_email") or "").strip()
+    auth_method = str(oauth_data.get("auth_method") or "").strip()
+
+    if name is not None and name.strip():
+        profile_name = normalize_account_name(name)
+        if not profile_name:
+            return (
+                False,
+                "Invalid profile name. Use 1-32 chars (`a-z`, `0-9`, `.`, `_`, `-`, starting with alphanumeric, not a reserved keyword).",
+                None,
+            )
+    else:
+        profile_name = derive_default_account_name(email)
+
+    target_dir = accounts_dir or get_accounts_dir()
+    profile_path = target_dir / f"{profile_name}.json"
+    _write_secret_json_atomic(profile_path, oauth_data)
+    return (
+        True,
+        f"Saved account `{profile_name}` (`{email}`).",
+        {"name": profile_name, "email": email, "auth_method": auth_method},
+    )
+
+
+def switch_account_profile(
+    target: Optional[str] = None,
+    agy_data_dir: Optional[Path] = None,
+    accounts_dir: Optional[Path] = None,
+) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+    """Switch active agy OAuth token to a saved profile (or toggle when target is None)."""
+    target_dir = accounts_dir or get_accounts_dir()
+    profiles = list_saved_accounts(target_dir)
+    if not profiles:
+        return False, "No saved account profiles yet. Use `/account save <name>` first.", None
+
+    data_dir = agy_data_dir or resolve_agy_data_dir()
+    oauth_path = data_dir / "antigravity-oauth-token"
+    cur_data = _read_oauth_json(oauth_path)
+    current_email = str((cur_data or {}).get("id_token_email") or "").strip().lower()
+
+    chosen: Optional[Dict[str, Any]] = None
+    if target is None or not target.strip():
+        if len(profiles) < 2:
+            return False, "Need at least 2 saved accounts to toggle. Save another account with `/account save <name>`.", None
+        cur_idx = -1
+        for i, prof in enumerate(profiles):
+            if prof["email"].lower() == current_email:
+                cur_idx = i
+                break
+        chosen = profiles[(cur_idx + 1) % len(profiles)] if cur_idx >= 0 else profiles[0]
+    else:
+        chosen = _find_saved_account(target, profiles)
+        if not chosen:
+            avail = ", ".join(f"`{p['name']}` ({p['email']})" for p in profiles)
+            return False, f"Saved account `{target}` not found. Available: {avail}", None
+
+    # Preserve any refreshed token on the currently active account before switching away.
+    if cur_data and current_email:
+        for prof in profiles:
+            if prof["email"].lower() == current_email and prof["path"] != chosen["path"]:
+                try:
+                    _write_secret_json_atomic(Path(prof["path"]), cur_data)
+                except Exception as exc:
+                    log.debug("Failed to sync active token back to %s: %s", prof["name"], exc)
+
+    chosen_data = _read_oauth_json(Path(chosen["path"]))
+    if not chosen_data:
+        return False, f"Saved profile `{chosen['name']}` is invalid or unreadable.", None
+
+    _write_secret_json_atomic(oauth_path, chosen_data)
+    with _USAGE_CACHE_LOCK:
+        _USAGE_CACHE.clear()
+
+    return True, f"Switched account to `{chosen['name']}` (`{chosen['email']}`).", chosen
+
+
+def remove_account_profile(
+    target: str,
+    accounts_dir: Optional[Path] = None,
+) -> Tuple[bool, str]:
+    """Delete a saved account profile file without modifying active agy login."""
+    profiles = list_saved_accounts(accounts_dir)
+    match = _find_saved_account(target, profiles)
+    if not match:
+        return False, f"Saved account `{target}` not found."
+    try:
+        Path(match["path"]).unlink()
+    except OSError as exc:
+        return False, f"Failed to remove `{match['name']}`: {exc}"
+    return True, f"Removed saved account `{match['name']}` (`{match['email']}`)."
+
+
+def sync_active_account_session(
+    state: Dict[str, Any],
+    email: Optional[str] = None,
+    agy_data_dir: Optional[Path] = None,
+) -> None:
+    """Persist current conversation_id, workspace, and last_usage under state['account_sessions'][email]."""
+    acct_email = (email or str(get_agy_account_info(agy_data_dir).get("email") or "")).strip().lower()
+    if not acct_email:
+        return
+    sessions = state.get("account_sessions")
+    if not isinstance(sessions, dict):
+        sessions = {}
+        state["account_sessions"] = sessions
+    entry: Dict[str, Any] = {
+        "conversation_id": str(state.get("conversation_id") or ""),
+        "workspace": str(state.get("workspace") or get_default_workspace()),
+    }
+    if isinstance(state.get("last_usage"), dict):
+        entry["last_usage"] = dict(state["last_usage"])
+    sessions[acct_email] = entry
+
+
+def restore_account_session(state: Dict[str, Any], target_email: str) -> None:
+    """Restore saved conversation_id, workspace, and last_usage for target_email (or reset if new)."""
+    key = str(target_email or "").strip().lower()
+    sessions = state.get("account_sessions")
+    if not isinstance(sessions, dict):
+        sessions = {}
+        state["account_sessions"] = sessions
+
+    saved = sessions.get(key) if key else None
+    if isinstance(saved, dict):
+        state["conversation_id"] = str(saved.get("conversation_id") or "")
+        saved_ws = str(saved.get("workspace") or "").strip()
+        if saved_ws:
+            state["workspace"] = saved_ws
+        elif not state.get("workspace"):
+            state["workspace"] = get_default_workspace()
+        if isinstance(saved.get("last_usage"), dict):
+            state["last_usage"] = dict(saved["last_usage"])
+        else:
+            state.pop("last_usage", None)
+    else:
+        state["conversation_id"] = ""
+        state.pop("last_usage", None)
+        if not state.get("workspace"):
+            state["workspace"] = get_default_workspace()
+        if key:
+            sessions[key] = {
+                "conversation_id": "",
+                "workspace": str(state["workspace"]),
+            }
+
+
+def switch_account_and_session(
+    target: Optional[str],
+    state: Dict[str, Any],
+    state_lock: threading.Lock,
+    agy_data_dir: Optional[Path] = None,
+    accounts_dir: Optional[Path] = None,
+) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+    """Switch active agy account AND swap per-account conversation/workspace/context state."""
+    prev_email = str(get_agy_account_info(agy_data_dir).get("email") or "").strip().lower()
+    with state_lock:
+        sync_active_account_session(state, prev_email, agy_data_dir=agy_data_dir)
+        save_state(state)
+
+    ok, msg, chosen = switch_account_profile(target, agy_data_dir=agy_data_dir, accounts_dir=accounts_dir)
+    if not ok or not chosen:
+        return ok, msg, chosen
+
+    with state_lock:
+        restore_account_session(state, chosen["email"])
+        save_state(state)
+
+    return True, msg, chosen
+
+
+def build_account_panel(
+    state: Dict[str, Any],
+    state_lock: threading.Lock,
+    include_quota: bool = True,
+    force_refresh_quota: bool = False,
+    status_note: str = "",
+    agy_data_dir: Optional[Path] = None,
+    accounts_dir: Optional[Path] = None,
+) -> Tuple[str, Dict[str, Any]]:
+    """Build interactive /account panel text and inline_keyboard markup."""
+    info = get_agy_account_info(agy_data_dir)
+    profiles = list_saved_accounts(accounts_dir)
+    with state_lock:
+        conv_id = str(state.get("conversation_id") or "")
+        ws = str(state.get("workspace") or get_default_workspace())
+        state_copy = dict(state)
+
+    ctx_summary = format_context_summary(
+        get_conversation_context_info(conv_id, state=state_copy, agy_data_dir=agy_data_dir)
+    )
+    model_summary = format_model_summary(info)
+    if include_quota:
+        quota_lines = format_usage_summary(get_agy_usage(force_refresh=force_refresh_quota))
+    else:
+        quota_lines = ["  - Fetching quota..."]
+
+    lines = ["👤 **AGY Account**"]
+    if status_note:
+        lines.append(status_note)
+    lines.append("")
+
+    if info.get("logged_in"):
+        email_str = info.get("email") or "<unknown>"
+        method_str = info.get("auth_method") or ""
+        acct_str = f"`{email_str}` (`{method_str}`)" if method_str else f"`{email_str}`"
+        lines.append(f"📧 **Email**: {acct_str}")
+    else:
+        lines.append("📧 **Status**: Not logged in (run `agy login` on the host)")
+
+    lines.append(f"🤖 **Model**: `{model_summary}`")
+    lines.append("📊 **Quota**:")
+    lines.extend([line.replace("  - ", "  • ", 1) for line in quota_lines])
+    lines.append(f"💬 **Session**: `{conv_id or '<new>'}`")
+    lines.append(f"🧠 **Context**: `{ctx_summary}`")
+    lines.append(f"📁 **Workspace**: `{ws}`")
+
+    active_email = str(info.get("email") or "").strip().lower()
+    rows: List[List[Dict[str, str]]] = []
+    for prof in profiles:
+        is_active = bool(active_email and prof.get("email", "").lower() == active_email)
+        prefix = "✅" if is_active else "○"
+        rows.append(
+            [
+                {
+                    "text": f"{prefix} {prof['name']} · {prof['email']}",
+                    "callback_data": f"acct:switch:{prof['name']}",
+                }
+            ]
+        )
+
+    action_row: List[Dict[str, str]] = []
+    saved_emails = {p.get("email", "").lower() for p in profiles}
+    if info.get("logged_in") and active_email and active_email not in saved_emails:
+        action_row.append({"text": "💾 Save current", "callback_data": "acct:save"})
+    action_row.append({"text": "🔄 Refresh", "callback_data": "acct:refresh"})
+    rows.append(action_row)
+
+    lines.append("")
+    if profiles:
+        lines.append("Tap a button below to switch account (with its quota & context).")
+    else:
+        lines.append("No saved profiles yet. Tap `💾 Save current` or run `/account save <name>`.")
+
+    return "\n".join(lines), {"inline_keyboard": rows}
+
+
+def get_agy_usage(
+    agy_bin: Optional[str] = None,
+    force_refresh: bool = False,
+    timeout: int = 15,
+) -> Dict[str, Any]:
+    """Fetch 5-hour and weekly quota usage via `agy usage --json` with short caching."""
+    bin_path = agy_bin or resolve_agy_bin()
+    active_email = str(get_agy_account_info().get("email") or "").strip().lower()
+    cache_key = f"{bin_path}|{active_email}"
+    now = time.monotonic()
+
+    if not force_refresh:
+        with _USAGE_CACHE_LOCK:
+            cached = _USAGE_CACHE.get(cache_key)
+            if cached and (now - cached[0]) < USAGE_CACHE_TTL_SECONDS:
+                return dict(cached[1])
+
+    try:
+        proc = subprocess.run(
+            [bin_path, "usage", "--json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": f"agy usage timed out after {timeout}s"}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
+        return {"ok": False, "error": err[:300]}
+
+    stdout = (proc.stdout or "").strip()
+    payload: Optional[Dict[str, Any]] = None
+    try:
+        parsed = json.loads(stdout)
+        if isinstance(parsed, dict):
+            payload = parsed
+    except json.JSONDecodeError:
+        for line in reversed(stdout.splitlines()):
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                parsed = json.loads(line)
+                if isinstance(parsed, dict):
+                    payload = parsed
+                    break
+            except json.JSONDecodeError:
+                continue
+
+    if payload is None:
+        return {"ok": False, "error": "Invalid JSON output from agy usage"}
+
+    groups_raw = ((payload.get("command") or {}).get("data") or {}).get("groups") or []
+    groups: List[Dict[str, Any]] = []
+    for grp in groups_raw:
+        if not isinstance(grp, dict):
+            continue
+        buckets: List[Dict[str, Any]] = []
+        for b in grp.get("buckets") or []:
+            if not isinstance(b, dict):
+                continue
+            buckets.append(
+                {
+                    "id": str(b.get("id") or ""),
+                    "name": str(b.get("name") or ""),
+                    "window": str(b.get("window") or ""),
+                    "remaining_fraction": b.get("remaining_fraction"),
+                    "reset_time": str(b.get("reset_time") or ""),
+                    "description": str(b.get("description") or ""),
+                }
+            )
+        groups.append({"name": str(grp.get("name") or "Models"), "buckets": buckets})
+
+    result: Dict[str, Any] = {
+        "ok": True,
+        "groups": groups,
+        "raw_text": str(payload.get("response") or "").strip(),
+        "fetched_at": time.time(),
+    }
+    with _USAGE_CACHE_LOCK:
+        _USAGE_CACHE[cache_key] = (time.monotonic(), result)
+    return dict(result)
+
+
+def _extract_5h_weekly_buckets(buckets: List[Dict[str, Any]]) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    b_5h: Optional[Dict[str, Any]] = None
+    b_1w: Optional[Dict[str, Any]] = None
+    for b in buckets:
+        win = str(b.get("window") or "").lower()
+        bid = str(b.get("id") or "").lower()
+        bname = str(b.get("name") or "").lower()
+        if win == "5h" or "5h" in bid or "five hour" in bname:
+            b_5h = b
+        elif win == "weekly" or "week" in bid or "weekly" in bname:
+            b_1w = b
+    return b_5h, b_1w
+
+
+def format_usage_summary(usage: Dict[str, Any]) -> List[str]:
+    """Format compact quota lines for /status."""
+    if not usage.get("ok"):
+        err = usage.get("error") or "unavailable"
+        return [f"  - Unavailable ({err})"]
+
+    groups = usage.get("groups") or []
+    if not groups:
+        return ["  - No quota data"]
+
+    lines: List[str] = []
+    for grp in groups:
+        b_5h, b_1w = _extract_5h_weekly_buckets(grp.get("buckets") or [])
+        parts: List[str] = []
+        if b_5h is not None:
+            parts.append(f"5h {format_quota_pct(b_5h.get('remaining_fraction'))}")
+        if b_1w is not None:
+            parts.append(f"1w {format_quota_pct(b_1w.get('remaining_fraction'))}")
+        if parts:
+            lines.append(f"  - {grp['name']}: {' | '.join(parts)}")
+    return lines or ["  - No quota data"]
+
+
+def format_usage_detail(usage: Dict[str, Any]) -> str:
+    """Format detailed 5-hour and weekly quota breakdown for /usage."""
+    if not usage.get("ok"):
+        return f"❌ Failed to query quota: {usage.get('error') or 'unknown error'}"
+
+    groups = usage.get("groups") or []
+    if not groups:
+        raw_text = usage.get("raw_text") or "No quota data returned."
+        return f"📊 **AGY Quota**\n\n{raw_text}"
+
+    lines = ["📊 **AGY Quota Remaining**"]
+    for grp in groups:
+        lines.append("")
+        lines.append(f"**{grp['name']}**")
+        b_5h, b_1w = _extract_5h_weekly_buckets(grp.get("buckets") or [])
+        ordered = [item for item in (("5-Hour", b_5h), ("Weekly", b_1w)) if item[1] is not None]
+        if not ordered:
+            ordered = [(b.get("name") or b.get("window") or "Quota", b) for b in (grp.get("buckets") or [])]
+        for label, bucket in ordered:
+            pct = format_quota_pct(bucket.get("remaining_fraction"))
+            reset_str = format_reset_time(str(bucket.get("reset_time") or ""))
+            if reset_str:
+                lines.append(f"- {label}: `{pct}` (resets {reset_str})")
+            else:
+                lines.append(f"- {label}: `{pct}`")
+    return "\n".join(lines)
+
+
+def _parse_protobuf_fields(data: bytes) -> List[Tuple[int, int, Any]]:
+    """Minimal protobuf wire-format decoder for extracting varint & bytes fields."""
+    fields: List[Tuple[int, int, Any]] = []
+    idx = 0
+    length = len(data)
+
+    def read_varint() -> Optional[int]:
+        nonlocal idx
+        val = 0
+        shift = 0
+        while idx < length:
+            byte = data[idx]
+            idx += 1
+            val |= (byte & 0x7F) << shift
+            if not (byte & 0x80):
+                return val
+            shift += 7
+            if shift > 63:
+                return None
+        return None
+
+    while idx < length:
+        tag = read_varint()
+        if tag is None:
+            break
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+        if field_num == 0:
+            break
+        if wire_type == 0:
+            val = read_varint()
+            if val is None:
+                break
+            fields.append((field_num, wire_type, val))
+        elif wire_type == 1:
+            if idx + 8 > length:
+                break
+            idx += 8
+            fields.append((field_num, wire_type, None))
+        elif wire_type == 2:
+            seg_len = read_varint()
+            if seg_len is None or seg_len < 0 or idx + seg_len > length:
+                break
+            sub = data[idx:idx + seg_len]
+            idx += seg_len
+            fields.append((field_num, wire_type, sub))
+        elif wire_type == 5:
+            if idx + 4 > length:
+                break
+            idx += 4
+            fields.append((field_num, wire_type, None))
+        else:
+            break
+    return fields
+
+
+def get_conversation_context_info(
+    conv_id: str,
+    state: Optional[Dict[str, Any]] = None,
+    agy_data_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Read current conversation context token size from local agy SQLite DB or state fallback."""
+    if not conv_id:
+        return {"available": False, "reason": "unbound"}
+
+    data_dir = agy_data_dir or resolve_agy_data_dir()
+    db_path = data_dir / "conversations" / f"{conv_id}.db"
+
+    if db_path.is_file():
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            db_size_bytes = db_path.stat().st_size
+            db_uri = db_path.resolve().as_uri()
+            try:
+                conn = sqlite3.connect(f"{db_uri}?mode=ro", uri=True, timeout=2.0)
+            except sqlite3.OperationalError:
+                conn = sqlite3.connect(f"{db_uri}?mode=ro&immutable=1", uri=True, timeout=2.0)
+            row_cnt = conn.execute("SELECT COUNT(*) FROM steps").fetchone()
+            step_count = int(row_cnt[0]) if row_cnt else 0
+
+            rows = conn.execute(
+                "SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx DESC LIMIT 50"
+            ).fetchall()
+            for step_idx, meta_blob in rows:
+                if not meta_blob:
+                    continue
+                for fnum, wtype, fval in _parse_protobuf_fields(bytes(meta_blob)):
+                    if fnum != 9 or wtype != 2:
+                        continue
+                    varints = {
+                        k: v
+                        for k, wt, v in _parse_protobuf_fields(fval)
+                        if wt == 0 and isinstance(v, int)
+                    }
+                    input_tokens = int(varints.get(2, 0))
+                    output_tokens = int(varints.get(3, 0))
+                    cache_creation_tokens = int(varints.get(4, 0))
+                    cache_read_tokens = int(varints.get(5, 0))
+                    thinking_tokens = int(varints.get(10, 0))
+                    context_tokens = input_tokens + cache_read_tokens + cache_creation_tokens
+                    if context_tokens > 0:
+                        return {
+                            "available": True,
+                            "source": "db",
+                            "conversation_id": conv_id,
+                            "context_tokens": context_tokens,
+                            "input_tokens": input_tokens,
+                            "cache_read_tokens": cache_read_tokens,
+                            "cache_creation_tokens": cache_creation_tokens,
+                            "output_tokens": output_tokens,
+                            "thinking_tokens": thinking_tokens,
+                            "step_count": step_count,
+                            "last_model_step_idx": int(step_idx),
+                            "db_size_bytes": db_size_bytes,
+                        }
+
+            return {
+                "available": True,
+                "source": "db",
+                "conversation_id": conv_id,
+                "context_tokens": None,
+                "step_count": step_count,
+                "db_size_bytes": db_size_bytes,
+            }
+        except Exception as exc:
+            log.debug("Failed to read conversation db %s: %s", db_path, exc)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    if isinstance(state, dict):
+        last_usage = state.get("last_usage")
+        if isinstance(last_usage, dict) and last_usage.get("conversation_id") == conv_id:
+            input_tokens = int(last_usage.get("input_tokens") or 0)
+            cache_read_tokens = int(last_usage.get("cache_read_tokens") or 0)
+            cache_creation_tokens = int(last_usage.get("cache_creation_tokens") or 0)
+            context_tokens = input_tokens + cache_read_tokens + cache_creation_tokens
+            if context_tokens == 0 and last_usage.get("total_tokens"):
+                context_tokens = int(last_usage.get("total_tokens") or 0)
+            if context_tokens > 0:
+                return {
+                    "available": True,
+                    "source": "state",
+                    "conversation_id": conv_id,
+                    "context_tokens": context_tokens,
+                    "input_tokens": input_tokens,
+                    "cache_read_tokens": cache_read_tokens,
+                    "cache_creation_tokens": cache_creation_tokens,
+                    "output_tokens": int(last_usage.get("output_tokens") or 0),
+                    "thinking_tokens": int(last_usage.get("thinking_tokens") or 0),
+                    "step_count": None,
+                    "db_size_bytes": None,
+                }
+
+    return {"available": False, "reason": "not_found", "conversation_id": conv_id}
+
+
+def format_context_summary(ctx: Dict[str, Any]) -> str:
+    """Format a compact single-line context summary for /status."""
+    if not ctx.get("available"):
+        if ctx.get("reason") == "unbound":
+            return "<no active session>"
+        return "N/A"
+    tokens = ctx.get("context_tokens")
+    tok_str = f"{format_tokens(tokens)} tokens" if tokens is not None else "N/A"
+    extras: List[str] = []
+    if ctx.get("step_count") is not None:
+        extras.append(f"{ctx['step_count']} steps")
+    if ctx.get("db_size_bytes") is not None:
+        extras.append(format_bytes(ctx["db_size_bytes"]))
+    if extras:
+        return f"{tok_str} ({', '.join(extras)})"
+    return tok_str
+
+
+def format_context_detail(conv_id: str, ctx: Dict[str, Any]) -> str:
+    """Format detailed context size breakdown for /context."""
+    if not conv_id or ctx.get("reason") == "unbound":
+        return "🧠 **Context Size**\n\nNo active conversation bound yet. Send a message first or use `/use <conversation_id>`."
+
+    if not ctx.get("available"):
+        return f"🧠 **Context Size**\n\n- Session: `{conv_id}`\n- Context: Not available yet (no local conversation data found)"
+
+    lines = ["🧠 **Context Size**", "", f"- Session: `{conv_id}`"]
+    tokens = ctx.get("context_tokens")
+    if tokens is not None:
+        lines.append(f"- Context tokens: `{format_tokens(tokens)}` (`{tokens:,}`)")
+        lines.append(f"- Uncached input: `{format_tokens(ctx.get('input_tokens'))}`")
+        lines.append(f"- Cache read: `{format_tokens(ctx.get('cache_read_tokens'))}`")
+        if ctx.get("cache_creation_tokens"):
+            lines.append(f"- Cache write: `{format_tokens(ctx.get('cache_creation_tokens'))}`")
+        if ctx.get("output_tokens") is not None:
+            lines.append(f"- Last output: `{format_tokens(ctx.get('output_tokens'))}`")
+        if ctx.get("thinking_tokens"):
+            lines.append(f"- Last thinking: `{format_tokens(ctx.get('thinking_tokens'))}`")
+    else:
+        lines.append("- Context tokens: `N/A` (no model step recorded yet)")
+
+    if ctx.get("step_count") is not None:
+        step_line = f"- Steps: `{ctx['step_count']}`"
+        if ctx.get("last_model_step_idx") is not None:
+            step_line += f" (last model step #{ctx['last_model_step_idx']})"
+        lines.append(step_line)
+    if ctx.get("db_size_bytes") is not None:
+        lines.append(f"- DB size: `{format_bytes(ctx['db_size_bytes'])}`")
+    return "\n".join(lines)
 
 
 def load_env_file(path: Path) -> None:
@@ -263,6 +1226,7 @@ class TelegramClient:
                     err_body = exc.read().decode("utf-8", errors="replace")[:500]
                 except Exception:
                     pass
+                setattr(exc, "_cached_err_body", err_body)
                 if exc.code in (429, 500, 502, 503, 504) and attempt + 1 < retries:
                     delay = 1.5 * (2 ** attempt)
                     log.warning(
@@ -276,7 +1240,8 @@ class TelegramClient:
                     )
                     time.sleep(delay)
                     continue
-                log.warning("Telegram %s HTTP %d: %s", method, exc.code, err_body)
+                if not (method == "editMessageText" and exc.code == 400 and "message is not modified" in err_body.lower()):
+                    log.warning("Telegram %s HTTP %d: %s", method, exc.code, err_body)
                 raise
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 last_exc = exc
@@ -297,7 +1262,7 @@ class TelegramClient:
     def get_updates(self, offset: int, timeout: int = 30) -> List[Dict[str, Any]]:
         res = self.call(
             "getUpdates",
-            {"offset": offset, "timeout": timeout, "allowed_updates": ["message"]},
+            {"offset": offset, "timeout": timeout, "allowed_updates": ["message", "callback_query"]},
             timeout=timeout + 10,
         )
         if not res.get("ok"):
@@ -337,11 +1302,12 @@ class TelegramClient:
             )
             return True
         except urllib.error.HTTPError as exc:
-            err_body = ""
-            try:
-                err_body = exc.read().decode("utf-8", errors="replace")
-            except Exception:
-                pass
+            err_body = str(getattr(exc, "_cached_err_body", "") or "")
+            if not err_body:
+                try:
+                    err_body = exc.read().decode("utf-8", errors="replace")
+                except Exception:
+                    pass
             if exc.code == 400 and "message is not modified" in err_body.lower():
                 return True
             log.warning("Failed to edit progress message %s: HTTP %d %s", message_id, exc.code, err_body[:200])
@@ -350,27 +1316,116 @@ class TelegramClient:
             log.warning("Failed to edit progress message %s: %s", message_id, exc)
             return False
 
-    def send_message(self, chat_id: int, text: str, format_markdown: bool = True) -> None:
+    def send_message(
+        self,
+        chat_id: int,
+        text: str,
+        format_markdown: bool = True,
+        reply_markup: Optional[Dict[str, Any]] = None,
+    ) -> None:
         if not format_markdown:
-            for chunk in split_message(text, MAX_TG_MSG_LEN):
-                self.call("sendMessage", {"chat_id": chat_id, "text": chunk}, timeout=30, retries=3)
+            chunks = split_message(text, MAX_TG_MSG_LEN)
+            for idx, chunk in enumerate(chunks):
+                payload: Dict[str, Any] = {"chat_id": chat_id, "text": chunk}
+                if reply_markup is not None and idx == len(chunks) - 1:
+                    payload["reply_markup"] = reply_markup
+                self.call("sendMessage", payload, timeout=30, retries=3)
             return
 
-        for html_chunk, plain_fallback in markdown_to_telegram_html_chunks(text, MAX_TG_HTML_LEN):
+        html_chunks = markdown_to_telegram_html_chunks(text, MAX_TG_HTML_LEN)
+        for idx, (html_chunk, plain_fallback) in enumerate(html_chunks):
+            attach_markup = reply_markup is not None and idx == len(html_chunks) - 1
             try:
-                self.call(
-                    "sendMessage",
-                    {"chat_id": chat_id, "text": html_chunk, "parse_mode": "HTML"},
-                    timeout=30,
-                    retries=3,
-                )
+                payload = {"chat_id": chat_id, "text": html_chunk, "parse_mode": "HTML"}
+                if attach_markup:
+                    payload["reply_markup"] = reply_markup
+                self.call("sendMessage", payload, timeout=30, retries=3)
             except urllib.error.HTTPError as exc:
                 if exc.code == 400:
                     log.warning("Telegram rejected HTML chunk (HTTP 400), falling back to plain text")
-                    for plain_chunk in split_message(plain_fallback, MAX_TG_MSG_LEN):
-                        self.call("sendMessage", {"chat_id": chat_id, "text": plain_chunk}, timeout=30, retries=3)
+                    plain_chunks = split_message(plain_fallback, MAX_TG_MSG_LEN)
+                    for p_idx, plain_chunk in enumerate(plain_chunks):
+                        p_payload: Dict[str, Any] = {"chat_id": chat_id, "text": plain_chunk}
+                        if attach_markup and p_idx == len(plain_chunks) - 1:
+                            p_payload["reply_markup"] = reply_markup
+                        self.call("sendMessage", p_payload, timeout=30, retries=3)
                 else:
                     raise
+
+    def edit_message_markup(
+        self,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        reply_markup: Optional[Dict[str, Any]] = None,
+        format_markdown: bool = True,
+    ) -> bool:
+        """Edit an existing message with Markdown/HTML formatting and optional inline keyboard."""
+        payload: Dict[str, Any] = {"chat_id": chat_id, "message_id": message_id}
+        plain_fallback = text[:MAX_TG_MSG_LEN]
+        if format_markdown:
+            chunks = markdown_to_telegram_html_chunks(text, MAX_TG_HTML_LEN)
+            html_chunk, plain_fallback = chunks[0]
+            payload["text"] = html_chunk
+            payload["parse_mode"] = "HTML"
+        else:
+            payload["text"] = plain_fallback
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+
+        try:
+            self.call("editMessageText", payload, timeout=20, retries=2)
+            return True
+        except urllib.error.HTTPError as exc:
+            err_body = str(getattr(exc, "_cached_err_body", "") or "")
+            if not err_body:
+                try:
+                    err_body = exc.read().decode("utf-8", errors="replace")
+                except Exception:
+                    pass
+            if exc.code == 400 and "message is not modified" in err_body.lower():
+                return True
+            if exc.code == 400 and format_markdown and "message is not modified" not in err_body.lower():
+                try:
+                    fallback_payload: Dict[str, Any] = {
+                        "chat_id": chat_id,
+                        "message_id": message_id,
+                        "text": plain_fallback[:MAX_TG_MSG_LEN],
+                    }
+                    if reply_markup is not None:
+                        fallback_payload["reply_markup"] = reply_markup
+                    self.call("editMessageText", fallback_payload, timeout=20, retries=2)
+                    return True
+                except Exception:
+                    pass
+            log.warning("Failed to edit interactive message %s: HTTP %d %s", message_id, exc.code, err_body[:200])
+            return False
+        except Exception as exc:
+            log.warning("Failed to edit interactive message %s: %s", message_id, exc)
+            return False
+
+    def answer_callback_query(self, callback_query_id: str, text: str = "", show_alert: bool = False) -> bool:
+        """Acknowledge a Telegram inline keyboard callback query; best-effort."""
+        payload: Dict[str, Any] = {"callback_query_id": callback_query_id}
+        if text:
+            payload["text"] = text[:190]
+        if show_alert:
+            payload["show_alert"] = True
+        try:
+            self.call("answerCallbackQuery", payload, timeout=15, retries=1)
+            return True
+        except Exception as exc:
+            log.warning("Failed to answer callback query: %s", exc)
+            return False
+
+    def set_my_commands(self, commands: List[Dict[str, str]]) -> bool:
+        """Register the bot's slash command menu with Telegram; best-effort."""
+        try:
+            res = self.call("setMyCommands", {"commands": commands}, timeout=20, retries=2)
+            return bool(res.get("ok"))
+        except Exception as exc:
+            log.warning("Failed to register Telegram bot commands: %s", exc)
+            return False
 
 
 def split_message(text: str, limit: int) -> List[str]:
@@ -781,10 +1836,27 @@ class AgyRunner:
         with self.state_lock:
             if self.state.get("conversation_id") != new_conv_id:
                 self.state["conversation_id"] = new_conv_id
+                sync_active_account_session(self.state)
                 save_state(self.state)
         with self.proc_lock:
             if self.task_info is not None:
                 self.task_info["conv_id"] = new_conv_id
+
+    def _persist_last_usage(self, conv_id: str, usage_obj: Any) -> None:
+        if not conv_id or not isinstance(usage_obj, dict):
+            return
+        with self.state_lock:
+            self.state["last_usage"] = {
+                "conversation_id": conv_id,
+                "input_tokens": int(usage_obj.get("input_tokens") or 0),
+                "output_tokens": int(usage_obj.get("output_tokens") or 0),
+                "thinking_tokens": int(usage_obj.get("thinking_tokens") or 0),
+                "cache_read_tokens": int(usage_obj.get("cache_read_tokens") or 0),
+                "cache_creation_tokens": int(usage_obj.get("cache_creation_tokens") or 0),
+                "total_tokens": int(usage_obj.get("total_tokens") or 0),
+            }
+            sync_active_account_session(self.state)
+            save_state(self.state)
 
     def run_prompt(self, chat_id: int, prompt: str) -> None:
         with self.proc_lock:
@@ -899,6 +1971,8 @@ class AgyRunner:
                             with self.proc_lock:
                                 if self.task_info is not None:
                                     self.task_info["last_stage"] = stage
+                                    if model:
+                                        self.task_info["model"] = str(model)
                         elif event == "step_update":
                             payload = obj.get("step_update") if isinstance(obj.get("step_update"), dict) else {}
                             step_conv_id = str(payload.get("conversation_id") or "").strip()
@@ -924,6 +1998,8 @@ class AgyRunner:
                             with self.proc_lock:
                                 if self.task_info is not None:
                                     self.task_info["last_stage"] = stage
+                                    if model:
+                                        self.task_info["model"] = str(model)
                                     self.task_info["step_count"] = step_cnt
                                     self.task_info["tool_calls"] = tool_cnt
                         elif event == "result":
@@ -933,12 +2009,16 @@ class AgyRunner:
                             res_conv_id = str(payload.get("conversation_id") or "").strip()
                             if res_conv_id:
                                 self._persist_conversation_id(res_conv_id)
+                            if isinstance(payload.get("usage"), dict):
+                                self._persist_last_usage(res_conv_id or conv_id, payload.get("usage"))
                         elif "response" in obj and "status" in obj:
                             with stream_lock:
                                 result_payload = obj
                             res_conv_id = str(obj.get("conversation_id") or "").strip()
                             if res_conv_id:
                                 self._persist_conversation_id(res_conv_id)
+                            if isinstance(obj.get("usage"), dict):
+                                self._persist_last_usage(res_conv_id or conv_id, obj.get("usage"))
                 except Exception as exc:
                     log.debug("stdout reader exited: %s", exc)
 
@@ -1120,14 +2200,19 @@ def handle_command(
             conv = state.get("conversation_id") or "<unbound, next message starts a new session>"
             ws = state.get("workspace") or get_default_workspace()
             idle_t, max_t = resolve_timeouts(state)
+        account_summary = format_account_summary(get_agy_account_info())
         tg.send_message(
             chat_id,
             "🤖 Antigravity (`agy`) Telegram Bridge connected.\n\n"
+            f"Account: `{account_summary}`\n"
             f"Session: `{conv}`\n"
             f"Workspace: `{ws}`\n"
             f"Timeouts: idle `{format_duration(idle_t, True)}` / max `{format_duration(max_t, True)}`\n\n"
             "Commands:\n"
-            "/status - Show session and task status\n"
+            "/status - Show session, account, quota, context & task status\n"
+            "/account [save|use|switch|remove] - View, save, or switch agy accounts\n"
+            "/usage - Show 5-hour and weekly remaining quota\n"
+            "/context - Show current conversation context size\n"
             "/new - Start a new conversation\n"
             "/use <conversation_id> - Switch to an existing conversation\n"
             "/cd <path> - Change working directory\n"
@@ -1140,9 +2225,21 @@ def handle_command(
     if cmd == "/status":
         with state_lock:
             conv = state.get("conversation_id") or "<unbound>"
+            raw_conv_id = str(state.get("conversation_id") or "")
             ws = state.get("workspace") or get_default_workspace()
             idle_t, max_t = resolve_timeouts(state)
+            state_copy = dict(state)
         snap = runner.get_status_snapshot()
+        account_info = get_agy_account_info()
+        account_summary = format_account_summary(account_info)
+        model_summary = format_model_summary(
+            account_info,
+            runtime_model=str((snap.get("model") if snap else "") or ""),
+        )
+        active_conv_id = str((snap.get("conv_id") if snap else "") or raw_conv_id)
+        ctx_summary = format_context_summary(get_conversation_context_info(active_conv_id, state=state_copy))
+        quota_lines = format_usage_summary(get_agy_usage(force_refresh=False))
+        quota_block = "\n".join(quota_lines)
         if snap:
             prompt_preview = str(snap.get("prompt") or "").replace("\n", " ")[:60]
             msg = (
@@ -1151,6 +2248,10 @@ def handle_command(
                 f"Stage: {snap.get('last_stage')}\n"
                 f"Tool calls: {snap.get('tool_calls', 0)}\n"
                 f"Prompt: {prompt_preview}\n"
+                f"Account: {account_summary}\n"
+                f"Model: {model_summary}\n"
+                f"Quota:\n{quota_block}\n"
+                f"Context: {ctx_summary}\n"
                 f"Session ID: {snap.get('conv_id') or conv}\n"
                 f"Workspace: {ws}\n"
                 f"Timeouts: idle {format_duration(idle_t, True)} / max {format_duration(max_t, True)}"
@@ -1158,11 +2259,123 @@ def handle_command(
         else:
             msg = (
                 f"Status: Idle ✅\n"
+                f"Account: {account_summary}\n"
+                f"Model: {model_summary}\n"
+                f"Quota:\n{quota_block}\n"
+                f"Context: {ctx_summary}\n"
                 f"Session ID: {conv}\n"
                 f"Workspace: {ws}\n"
                 f"Timeouts: idle {format_duration(idle_t, True)} / max {format_duration(max_t, True)}"
             )
         tg.send_message(chat_id, msg)
+        return True
+
+    if cmd in ("/account", "/whoami"):
+        if not arg or arg.lower() in ("list", "help"):
+            tg.send_chat_action(chat_id, "typing")
+            panel_text, panel_markup = build_account_panel(
+                state,
+                state_lock,
+                include_quota=True,
+                force_refresh_quota=False,
+            )
+            tg.send_message(chat_id, panel_text, reply_markup=panel_markup)
+            return True
+
+        sub_parts = arg.split(maxsplit=1)
+        sub = sub_parts[0].lower()
+        rest = sub_parts[1].strip() if len(sub_parts) > 1 else ""
+
+        if sub == "save":
+            ok, msg, saved_info = save_current_account_profile(rest or None)
+            if ok:
+                with state_lock:
+                    sync_active_account_session(state, (saved_info or {}).get("email"))
+                    save_state(state)
+                panel_text, panel_markup = build_account_panel(
+                    state,
+                    state_lock,
+                    include_quota=True,
+                    force_refresh_quota=False,
+                    status_note=f"✅ {msg}",
+                )
+                tg.send_message(chat_id, panel_text, reply_markup=panel_markup)
+            else:
+                tg.send_message(chat_id, f"❌ {msg}")
+            return True
+
+        if sub in ("use", "switch"):
+            if runner.is_busy():
+                tg.send_message(
+                    chat_id,
+                    "⏳ A task is currently running. Wait for it to finish or send /cancel before switching accounts.",
+                )
+                return True
+            if sub == "use" and not rest:
+                tg.send_message(chat_id, "Usage: /account use <name|email>")
+                return True
+            tg.send_chat_action(chat_id, "typing")
+            ok, msg, _ = switch_account_and_session(rest or None, state, state_lock)
+            if ok:
+                panel_text, panel_markup = build_account_panel(
+                    state,
+                    state_lock,
+                    include_quota=True,
+                    force_refresh_quota=True,
+                    status_note=f"🔄 {msg}",
+                )
+                tg.send_message(chat_id, panel_text, reply_markup=panel_markup)
+            else:
+                tg.send_message(chat_id, f"❌ {msg}")
+            return True
+
+        if sub in ("remove", "rm", "del", "delete"):
+            if not rest:
+                tg.send_message(chat_id, "Usage: /account remove <name|email>")
+                return True
+            ok, msg = remove_account_profile(rest)
+            tg.send_message(chat_id, f"🗑️ {msg}" if ok else f"❌ {msg}")
+            return True
+
+        # Shorthand: `/account <name|email>` switches to a matching saved profile.
+        if _find_saved_account(arg, list_saved_accounts()):
+            if runner.is_busy():
+                tg.send_message(
+                    chat_id,
+                    "⏳ A task is currently running. Wait for it to finish or send /cancel before switching accounts.",
+                )
+                return True
+            tg.send_chat_action(chat_id, "typing")
+            ok, msg, _ = switch_account_and_session(arg, state, state_lock)
+            if ok:
+                panel_text, panel_markup = build_account_panel(
+                    state,
+                    state_lock,
+                    include_quota=True,
+                    force_refresh_quota=True,
+                    status_note=f"🔄 {msg}",
+                )
+                tg.send_message(chat_id, panel_text, reply_markup=panel_markup)
+            else:
+                tg.send_message(chat_id, f"❌ {msg}")
+            return True
+
+        tg.send_message(
+            chat_id,
+            "❌ Unknown account or subcommand. Use `/account` to open the interactive switcher.",
+        )
+        return True
+
+    if cmd in ("/usage", "/quota"):
+        tg.send_chat_action(chat_id, "typing")
+        tg.send_message(chat_id, format_usage_detail(get_agy_usage(force_refresh=True)))
+        return True
+
+    if cmd == "/context":
+        with state_lock:
+            conv_id = str(state.get("conversation_id") or "")
+            state_copy = dict(state)
+        tg.send_message(chat_id, format_context_detail(conv_id, get_conversation_context_info(conv_id, state=state_copy)))
         return True
 
     if cmd == "/timeout":
@@ -1235,6 +2448,8 @@ def handle_command(
             return True
         with state_lock:
             state["conversation_id"] = ""
+            state.pop("last_usage", None)
+            sync_active_account_session(state)
             save_state(state)
         tg.send_message(chat_id, "🆕 Session reset. Your next message will start a new agy conversation.")
         return True
@@ -1245,6 +2460,8 @@ def handle_command(
             return True
         with state_lock:
             state["conversation_id"] = arg
+            state.pop("last_usage", None)
+            sync_active_account_session(state)
             save_state(state)
         tg.send_message(chat_id, f"🔗 Bound to session: `{arg}`")
         return True
@@ -1259,6 +2476,7 @@ def handle_command(
             return True
         with state_lock:
             state["workspace"] = str(target)
+            sync_active_account_session(state)
             save_state(state)
         tg.send_message(chat_id, f"📁 Workspace changed to: `{target}`")
         return True
@@ -1271,6 +2489,136 @@ def handle_command(
         return True
 
     return False
+
+
+def handle_callback_query(
+    cb: Dict[str, Any],
+    tg: TelegramClient,
+    runner: AgyRunner,
+    state: Dict[str, Any],
+    state_lock: threading.Lock,
+    allowed_ids: Set[int],
+) -> bool:
+    """Handle Telegram inline keyboard callback queries."""
+    cb_id = str(cb.get("id") or "")
+    user_id = (cb.get("from") or {}).get("id")
+    msg = cb.get("message") or {}
+    chat_id = (msg.get("chat") or {}).get("id")
+    message_id = msg.get("message_id")
+    data = str(cb.get("data") or "").strip()
+
+    if user_id is None or int(user_id) not in allowed_ids:
+        log.warning("Unauthorized callback_query from user_id=%s chat_id=%s", user_id, chat_id)
+        if cb_id:
+            tg.answer_callback_query(cb_id, "Unauthorized", show_alert=True)
+        return True
+
+    if not data.startswith("acct:"):
+        if cb_id:
+            tg.answer_callback_query(cb_id)
+        return False
+
+    if chat_id is None or message_id is None:
+        if cb_id:
+            tg.answer_callback_query(cb_id)
+        return True
+
+    cid = int(chat_id)
+    mid = int(message_id)
+
+    if data == "acct:refresh":
+        if cb_id:
+            tg.answer_callback_query(cb_id, "🔄 Refreshing...")
+        panel_text, panel_markup = build_account_panel(
+            state,
+            state_lock,
+            include_quota=True,
+            force_refresh_quota=True,
+        )
+        tg.edit_message_markup(cid, mid, panel_text, reply_markup=panel_markup)
+        return True
+
+    if data == "acct:save":
+        ok, status_msg, saved_info = save_current_account_profile(None)
+        if ok:
+            with state_lock:
+                sync_active_account_session(state, (saved_info or {}).get("email"))
+                save_state(state)
+        if cb_id:
+            tg.answer_callback_query(cb_id, status_msg)
+        note = f"✅ {status_msg}" if ok else f"❌ {status_msg}"
+        panel_text, panel_markup = build_account_panel(
+            state,
+            state_lock,
+            include_quota=True,
+            force_refresh_quota=False,
+            status_note=note,
+        )
+        tg.edit_message_markup(cid, mid, panel_text, reply_markup=panel_markup)
+        return True
+
+    if data.startswith("acct:switch:"):
+        target_name = data[len("acct:switch:"):].strip()
+        if runner.is_busy():
+            if cb_id:
+                tg.answer_callback_query(
+                    cb_id,
+                    "⏳ A task is currently running. Wait or send /cancel first.",
+                    show_alert=True,
+                )
+            return True
+
+        current_email = str(get_agy_account_info().get("email") or "").strip().lower()
+        target_prof = _find_saved_account(target_name, list_saved_accounts())
+        if target_prof and current_email and target_prof.get("email", "").lower() == current_email:
+            if cb_id:
+                tg.answer_callback_query(cb_id, f"✅ Already using {target_prof['name']}")
+            panel_text, panel_markup = build_account_panel(
+                state,
+                state_lock,
+                include_quota=True,
+                force_refresh_quota=True,
+            )
+            tg.edit_message_markup(cid, mid, panel_text, reply_markup=panel_markup)
+            return True
+
+        if cb_id:
+            tg.answer_callback_query(cb_id, f"🔄 Switching to {target_name}...")
+
+        ok, status_msg, chosen = switch_account_and_session(target_name, state, state_lock)
+        if not ok:
+            panel_text, panel_markup = build_account_panel(
+                state,
+                state_lock,
+                include_quota=True,
+                force_refresh_quota=False,
+                status_note=f"❌ {status_msg}",
+            )
+            tg.edit_message_markup(cid, mid, panel_text, reply_markup=panel_markup)
+            return True
+
+        # Flip ✅ immediately while fetching live quota for the newly selected account.
+        loading_text, loading_markup = build_account_panel(
+            state,
+            state_lock,
+            include_quota=False,
+            status_note=f"🔄 Switched to `{(chosen or {}).get('name', target_name)}` — loading quota...",
+        )
+        tg.edit_message_markup(cid, mid, loading_text, reply_markup=loading_markup)
+
+        final_text, final_markup = build_account_panel(
+            state,
+            state_lock,
+            include_quota=True,
+            force_refresh_quota=True,
+            status_note=f"✅ {status_msg}",
+        )
+        tg.edit_message_markup(cid, mid, final_text, reply_markup=final_markup)
+        return True
+
+    if cb_id:
+        tg.answer_callback_query(cb_id)
+    return True
 
 
 def run_check(env_file: Path, data_dir: Path) -> int:
@@ -1354,6 +2702,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
 
     tg = TelegramClient(token)
+    if tg.set_my_commands(BOT_COMMANDS):
+        log.info("Registered %d Telegram bot commands.", len(BOT_COMMANDS))
     state = load_state()
     state_lock = threading.Lock()
     runner = AgyRunner(tg, state, state_lock)
@@ -1389,6 +2739,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     state["offset"] = max(int(state.get("offset", 0)), upd_id + 1)
                     save_state(state)
 
+                if "callback_query" in upd and isinstance(upd["callback_query"], dict):
+                    handle_callback_query(upd["callback_query"], tg, runner, state, state_lock, allowed_ids)
+                    continue
+
                 msg = upd.get("message") or {}
                 text = (msg.get("text") or "").strip()
                 user_id = (msg.get("from") or {}).get("id")
@@ -1399,6 +2753,10 @@ def main(argv: Optional[List[str]] = None) -> int:
 
                 if int(user_id) not in allowed_ids:
                     log.warning("Unauthorized access attempt from user_id=%s chat_id=%s", user_id, chat_id)
+                    continue
+
+                if text.lower() == "account":
+                    handle_command("/account", int(chat_id), tg, runner, state, state_lock)
                     continue
 
                 if text.startswith("/") and handle_command(text, int(chat_id), tg, runner, state, state_lock):

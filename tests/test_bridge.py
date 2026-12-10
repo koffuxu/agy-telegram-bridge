@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,8 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 import unittest
+from unittest.mock import patch
+import urllib.error
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
@@ -24,15 +27,42 @@ class FakeTelegram:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.messages: List[str] = []
+        self.markups: List[Optional[Dict[str, Any]]] = []
+        self.edited_panels: List[Dict[str, Any]] = []
+        self.callback_answers: List[Dict[str, Any]] = []
         self.progress_msgs: List[Dict[str, Any]] = []
         self._next_id = 100
 
     def send_chat_action(self, chat_id: int, action: str = "typing") -> None:
         pass
 
-    def send_message(self, chat_id: int, text: str, format_markdown: bool = True) -> None:
+    def send_message(
+        self,
+        chat_id: int,
+        text: str,
+        format_markdown: bool = True,
+        reply_markup: Optional[Dict[str, Any]] = None,
+    ) -> None:
         with self.lock:
             self.messages.append(text)
+            self.markups.append(reply_markup)
+
+    def edit_message_markup(
+        self,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        reply_markup: Optional[Dict[str, Any]] = None,
+        format_markdown: bool = True,
+    ) -> bool:
+        with self.lock:
+            self.edited_panels.append({"chat_id": chat_id, "message_id": message_id, "text": text, "reply_markup": reply_markup})
+            return True
+
+    def answer_callback_query(self, callback_query_id: str, text: str = "", show_alert: bool = False) -> bool:
+        with self.lock:
+            self.callback_answers.append({"id": callback_query_id, "text": text, "show_alert": show_alert})
+            return True
 
     def send_message_returning_id(self, chat_id: int, text: str) -> Optional[int]:
         with self.lock:
@@ -121,6 +151,90 @@ elif mode == "cancel":
     return script
 
 
+def encode_varint(val: int) -> bytes:
+    out = bytearray()
+    while True:
+        byte = val & 0x7F
+        val >>= 7
+        if val:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            break
+    return bytes(out)
+
+
+def encode_pb_varint(field_num: int, val: int) -> bytes:
+    return encode_varint((field_num << 3) | 0) + encode_varint(val)
+
+
+def encode_pb_bytes(field_num: int, data: bytes) -> bytes:
+    return encode_varint((field_num << 3) | 2) + encode_varint(len(data)) + data
+
+
+def make_fake_usage_agy(tmpdir: Path, count_file: Optional[Path] = None) -> Path:
+    script = tmpdir / "fake_usage_agy.py"
+    payload = {
+        "conversation_id": "",
+        "status": "SUCCESS",
+        "response": "Gemini Models\tWeekly Limit Remaining\t23%\n",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {
+                                "id": "gemini-weekly",
+                                "name": "Weekly Limit Remaining",
+                                "window": "weekly",
+                                "remaining_fraction": 0.23,
+                                "reset_time": "2099-12-12T23:03:49Z",
+                            },
+                            {
+                                "id": "gemini-5h",
+                                "name": "Five Hour Limit Remaining",
+                                "window": "5h",
+                                "remaining_fraction": 0.988,
+                                "reset_time": "2099-12-10T19:32:54Z",
+                            },
+                        ],
+                    },
+                    {
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            {
+                                "id": "3p-weekly",
+                                "name": "Weekly Limit Remaining",
+                                "window": "weekly",
+                                "remaining_fraction": 1.0,
+                            },
+                            {
+                                "id": "3p-5h",
+                                "name": "Five Hour Limit Remaining",
+                                "window": "5h",
+                                "remaining_fraction": 1.0,
+                            },
+                        ],
+                    },
+                ]
+            },
+        },
+    }
+    code = f"""#!/usr/bin/env python3
+import json
+count_file = {str(count_file) if count_file else ""!r}
+if count_file:
+    with open(count_file, "a", encoding="utf-8") as f:
+        f.write("1\\n")
+print(json.dumps({payload!r}))
+"""
+    script.write_text(code, encoding="utf-8")
+    script.chmod(0o755)
+    return script
+
+
 def is_pid_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -135,11 +249,15 @@ class BridgeTests(unittest.TestCase):
     def setUp(self) -> None:
         self._orig_state_file = bridge.STATE_FILE
         self._orig_env = dict(os.environ)
+        with bridge._USAGE_CACHE_LOCK:
+            bridge._USAGE_CACHE.clear()
 
     def tearDown(self) -> None:
         bridge.STATE_FILE = self._orig_state_file
         os.environ.clear()
         os.environ.update(self._orig_env)
+        with bridge._USAGE_CACHE_LOCK:
+            bridge._USAGE_CACHE.clear()
 
     def test_markdown_to_telegram_html(self) -> None:
         sample = (
@@ -303,6 +421,24 @@ class BridgeTests(unittest.TestCase):
             subdir = tmp / "proj"
             subdir.mkdir()
 
+            agy_data = tmp / "agy_data"
+            agy_data.mkdir()
+            (agy_data / "antigravity-oauth-token").write_text(
+                json.dumps({"token": "secret", "auth_method": "consumer", "id_token_email": "u@example.com"}),
+                encoding="utf-8",
+            )
+            (agy_data / "settings.json").write_text(
+                json.dumps({
+                    "model": "Orchestrator (Neon)",
+                    "orchestrator": {"planner": "Gemini 4 Neon (High)", "executor": "Gemini 4 Hydrogen (Medium)"},
+                }),
+                encoding="utf-8",
+            )
+            os.environ.pop("AGY_MODEL", None)
+            fake_agy = make_fake_usage_agy(tmp)
+            os.environ["AGY_BIN"] = str(fake_agy)
+            os.environ["AGY_DATA_DIR"] = str(agy_data)
+
             tg = FakeTelegram()
             state: Dict[str, Any] = {"conversation_id": "abc-123", "workspace": str(tmp)}
             lock = threading.Lock()
@@ -317,6 +453,12 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(state["max_timeout_seconds"], 7200)
             self.assertTrue(bridge.handle_command("/status", 1, tg, runner, state, lock))
             self.assertIn("Timeouts: idle 5m / max 2h", tg.messages[-1])
+            self.assertIn("u@example.com (consumer)", tg.messages[-1])
+            self.assertIn(
+                "Model: Orchestrator (Neon) [planner: Gemini 4 Neon (High), executor: Gemini 4 Hydrogen (Medium)]",
+                tg.messages[-1],
+            )
+            self.assertIn("Gemini Models: 5h 98.8% | 1w 23%", tg.messages[-1])
             self.assertTrue(bridge.handle_command("/timeout reset", 1, tg, runner, state, lock))
             self.assertNotIn("idle_timeout_seconds", state)
             self.assertNotIn("max_timeout_seconds", state)
@@ -329,6 +471,467 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(state["conversation_id"], "custom-conv-id")
             self.assertTrue(bridge.handle_command("/new", 1, tg, runner, state, lock))
             self.assertEqual(state["conversation_id"], "")
+
+    def test_account_info_oauth_and_log_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            agy_data = Path(td)
+            secret_val = "ya29.super-secret-oauth-token-do-not-leak"
+            (agy_data / "antigravity-oauth-token").write_text(
+                json.dumps({
+                    "token": secret_val,
+                    "auth_method": "consumer",
+                    "id_token_email": "alice@example.com",
+                }),
+                encoding="utf-8",
+            )
+            (agy_data / "settings.json").write_text(
+                json.dumps({
+                    "model": "Orchestrator (Neon)",
+                    "orchestrator": {"planner": "Gemini 4 Neon (High)", "executor": "Gemini 4 Hydrogen (Medium)"},
+                }),
+                encoding="utf-8",
+            )
+            os.environ.pop("AGY_MODEL", None)
+
+            info = bridge.get_agy_account_info(agy_data)
+            self.assertTrue(info["logged_in"])
+            self.assertEqual(info["email"], "alice@example.com")
+            self.assertEqual(info["auth_method"], "consumer")
+            self.assertEqual(info["model"], "Orchestrator (Neon)")
+            detail = bridge.format_account_detail(info)
+            self.assertIn("alice@example.com", detail)
+            self.assertIn("Orchestrator (Neon)", detail)
+            self.assertNotIn(secret_val, detail)
+            self.assertNotIn(secret_val, json.dumps(info))
+
+            # Fallback to cli.log when oauth file is missing
+            (agy_data / "antigravity-oauth-token").unlink()
+            (agy_data / "cli.log").write_text(
+                "I1210 10:00:00 server_oauth.go:303] applyAuthResult: email=old@example.com, authMethod=consumer, quotaProject=\n"
+                "I1210 22:00:00 server_oauth.go:303] applyAuthResult: email=bob@example.com, authMethod=enterprise, quotaProject=\n",
+                encoding="utf-8",
+            )
+            fallback = bridge.get_agy_account_info(agy_data)
+            self.assertTrue(fallback["logged_in"])
+            self.assertEqual(fallback["email"], "bob@example.com")
+            self.assertEqual(fallback["auth_method"], "enterprise")
+
+    def test_usage_json_parsing_and_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            count_file = tmp / "calls.txt"
+            fake_agy = make_fake_usage_agy(tmp, count_file=count_file)
+
+            u1 = bridge.get_agy_usage(str(fake_agy), force_refresh=False)
+            self.assertTrue(u1["ok"])
+            self.assertEqual(len(u1["groups"]), 2)
+            summary = "\n".join(bridge.format_usage_summary(u1))
+            self.assertIn("Gemini Models: 5h 98.8% | 1w 23%", summary)
+            self.assertIn("Claude and GPT models: 5h 100% | 1w 100%", summary)
+
+            detail = bridge.format_usage_detail(u1)
+            self.assertIn("5-Hour: `98.8%`", detail)
+            self.assertIn("Weekly: `23%`", detail)
+            self.assertIn("resets ", detail)
+
+            # Cached call should not invoke subprocess again
+            u2 = bridge.get_agy_usage(str(fake_agy), force_refresh=False)
+            self.assertTrue(u2["ok"])
+            self.assertEqual(len(count_file.read_text(encoding="utf-8").splitlines()), 1)
+
+            # force_refresh=True bypasses cache
+            u3 = bridge.get_agy_usage(str(fake_agy), force_refresh=True)
+            self.assertTrue(u3["ok"])
+            self.assertEqual(len(count_file.read_text(encoding="utf-8").splitlines()), 2)
+
+            # Non-existent binary returns graceful error
+            u_err = bridge.get_agy_usage(str(tmp / "missing_agy"), force_refresh=True)
+            self.assertFalse(u_err["ok"])
+            self.assertIn("Failed to query quota", bridge.format_usage_detail(u_err))
+
+    def test_context_size_from_conversation_db(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            agy_data = Path(td)
+            conv_id = "conv-ctx-123"
+            db_dir = agy_data / "conversations"
+            db_dir.mkdir(parents=True)
+            db_path = db_dir / f"{conv_id}.db"
+
+            usage_pb = (
+                encode_pb_varint(1, 1532)
+                + encode_pb_varint(2, 3151)     # input_tokens
+                + encode_pb_varint(3, 1708)     # output_tokens
+                + encode_pb_varint(4, 250)      # cache_creation_tokens
+                + encode_pb_varint(5, 270740)   # cache_read_tokens
+                + encode_pb_varint(10, 1680)    # thinking_tokens
+            )
+            step_meta_pb = encode_pb_bytes(9, usage_pb)
+
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, metadata blob)")
+            conn.execute("INSERT INTO steps (idx, step_type, metadata) VALUES (1, 14, NULL)")
+            conn.execute("INSERT INTO steps (idx, step_type, metadata) VALUES (2, 15, ?)", (step_meta_pb,))
+            conn.commit()
+            conn.close()
+
+            ctx = bridge.get_conversation_context_info(conv_id, state={}, agy_data_dir=agy_data)
+            self.assertTrue(ctx["available"])
+            self.assertEqual(ctx["source"], "db")
+            self.assertEqual(ctx["context_tokens"], 3151 + 250 + 270740)
+            self.assertEqual(ctx["input_tokens"], 3151)
+            self.assertEqual(ctx["cache_read_tokens"], 270740)
+            self.assertEqual(ctx["cache_creation_tokens"], 250)
+            self.assertEqual(ctx["output_tokens"], 1708)
+            self.assertEqual(ctx["thinking_tokens"], 1680)
+            self.assertEqual(ctx["step_count"], 2)
+            self.assertEqual(ctx["last_model_step_idx"], 2)
+
+            summary = bridge.format_context_summary(ctx)
+            self.assertIn("274k tokens", summary)
+            self.assertIn("2 steps", summary)
+
+            detail = bridge.format_context_detail(conv_id, ctx)
+            self.assertIn("274,141", detail)
+            self.assertIn("Last thinking", detail)
+
+            # Unbound session
+            unbound = bridge.get_conversation_context_info("", state={}, agy_data_dir=agy_data)
+            self.assertEqual(bridge.format_context_summary(unbound), "<no active session>")
+
+            # State fallback when DB does not exist
+            state_fb = {
+                "last_usage": {
+                    "conversation_id": "conv-state-only",
+                    "input_tokens": 1200,
+                    "cache_read_tokens": 8800,
+                    "output_tokens": 300,
+                }
+            }
+            ctx_fb = bridge.get_conversation_context_info("conv-state-only", state=state_fb, agy_data_dir=agy_data)
+            self.assertTrue(ctx_fb["available"])
+            self.assertEqual(ctx_fb["source"], "state")
+            self.assertEqual(ctx_fb["context_tokens"], 10000)
+
+    def test_new_slash_commands_and_bot_menu(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bridge.STATE_FILE = tmp / "state.json"
+            agy_data = tmp / "agy_data"
+            agy_data.mkdir()
+            (agy_data / "antigravity-oauth-token").write_text(
+                json.dumps({"token": "secret", "auth_method": "consumer", "id_token_email": "me@example.com"}),
+                encoding="utf-8",
+            )
+            os.environ["AGY_BIN"] = str(make_fake_usage_agy(tmp))
+            os.environ["AGY_DATA_DIR"] = str(agy_data)
+
+            tg = FakeTelegram()
+            state: Dict[str, Any] = {
+                "conversation_id": "conv-menu-1",
+                "workspace": str(tmp),
+                "last_usage": {
+                    "conversation_id": "conv-menu-1",
+                    "input_tokens": 5000,
+                    "cache_read_tokens": 45000,
+                    "output_tokens": 400,
+                },
+            }
+            lock = threading.Lock()
+            runner = bridge.AgyRunner(tg, state, lock)
+
+            self.assertTrue(bridge.handle_command("/account", 1, tg, runner, state, lock))
+            self.assertIn("me@example.com", tg.messages[-1])
+
+            self.assertTrue(bridge.handle_command("/whoami", 1, tg, runner, state, lock))
+            self.assertIn("me@example.com", tg.messages[-1])
+
+            self.assertTrue(bridge.handle_command("/usage", 1, tg, runner, state, lock))
+            self.assertIn("Gemini Models", tg.messages[-1])
+            self.assertIn("98.8%", tg.messages[-1])
+
+            self.assertTrue(bridge.handle_command("/quota", 1, tg, runner, state, lock))
+            self.assertIn("Weekly", tg.messages[-1])
+
+            self.assertTrue(bridge.handle_command("/context", 1, tg, runner, state, lock))
+            self.assertIn("50k", tg.messages[-1])
+
+            self.assertTrue(bridge.handle_command("/help", 1, tg, runner, state, lock))
+            self.assertIn("/account", tg.messages[-1])
+            self.assertIn("/usage", tg.messages[-1])
+            self.assertIn("/context", tg.messages[-1])
+
+            # Verify BOT_COMMANDS and TelegramClient.set_my_commands
+            cmd_names = {c["command"] for c in bridge.BOT_COMMANDS}
+            self.assertTrue({"status", "account", "usage", "context", "new", "use", "cd", "timeout", "cancel", "help"}.issubset(cmd_names))
+            client = bridge.TelegramClient("dummy-token")
+            with patch.object(client, "call", return_value={"ok": True, "result": True}) as mock_call:
+                self.assertTrue(client.set_my_commands(bridge.BOT_COMMANDS))
+                mock_call.assert_called_once()
+                self.assertEqual(mock_call.call_args[0][0], "setMyCommands")
+                self.assertEqual(mock_call.call_args[0][1]["commands"], bridge.BOT_COMMANDS)
+
+    def test_account_profile_save_switch_toggle_and_remove(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            data_dir = tmp / "bridge_data"
+            data_dir.mkdir()
+            bridge.STATE_FILE = data_dir / "state.json"
+
+            agy_data = tmp / "agy_data"
+            agy_data.mkdir()
+            os.environ["AGY_BIN"] = str(make_fake_usage_agy(tmp))
+            os.environ["AGY_DATA_DIR"] = str(agy_data)
+            oauth_path = agy_data / "antigravity-oauth-token"
+
+            tok1 = {
+                "token": {"access_token": "ya29.secret-one", "refresh_token": "1//refresh-one"},
+                "auth_method": "consumer",
+                "id_token_email": "alice@example.com",
+            }
+            tok2 = {
+                "token": {"access_token": "ya29.secret-two", "refresh_token": "1//refresh-two"},
+                "auth_method": "consumer",
+                "id_token_email": "bob123@example.com",
+            }
+            oauth_path.write_text(json.dumps(tok1), encoding="utf-8")
+
+            tg = FakeTelegram()
+            state: Dict[str, Any] = {"conversation_id": "", "workspace": str(tmp)}
+            lock = threading.Lock()
+            runner = bridge.AgyRunner(tg, state, lock)
+
+            # Save first account as alice
+            self.assertTrue(bridge.handle_command("/account save alice", 1, tg, runner, state, lock))
+            self.assertIn("Saved account `alice` (`alice@example.com`)", tg.messages[-1])
+            accounts_dir = bridge.get_accounts_dir()
+            alice_file = accounts_dir / "alice.json"
+            self.assertTrue(alice_file.is_file())
+            self.assertEqual(accounts_dir.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(alice_file.stat().st_mode & 0o777, 0o600)
+
+            # Reject invalid or reserved profile names
+            self.assertTrue(bridge.handle_command("/account save ../evil", 1, tg, runner, state, lock))
+            self.assertIn("Invalid profile name", tg.messages[-1])
+            self.assertTrue(bridge.handle_command("/account save save", 1, tg, runner, state, lock))
+            self.assertIn("Invalid profile name", tg.messages[-1])
+
+            # Log in as second account and save both default-named and explicit-named
+            oauth_path.write_text(json.dumps(tok2), encoding="utf-8")
+            self.assertTrue(bridge.handle_command("/account save", 1, tg, runner, state, lock))
+            self.assertIn("Saved account `bob123` (`bob123@example.com`)", tg.messages[-1])
+            self.assertTrue(bridge.handle_command("/account save bob", 1, tg, runner, state, lock))
+            self.assertIn("Saved account `bob` (`bob123@example.com`)", tg.messages[-1])
+
+            # Remove the redundant default-named profile so exactly 2 remain for toggling
+            self.assertTrue(bridge.handle_command("/account remove bob123", 1, tg, runner, state, lock))
+            self.assertIn("Removed saved account `bob123`", tg.messages[-1])
+
+            # /account opens interactive panel with ✅ on active profile
+            self.assertTrue(bridge.handle_command("/account", 1, tg, runner, state, lock))
+            last_markup = tg.markups[-1]
+            self.assertIsNotNone(last_markup)
+            btn_texts = [btn["text"] for row in last_markup["inline_keyboard"] for btn in row]
+            self.assertTrue(any(t.startswith("○ alice") for t in btn_texts))
+            self.assertTrue(any(t.startswith("✅ bob") for t in btn_texts))
+
+            # Simulate token refresh on active bob before switching to alice
+            tok2_refreshed = {
+                "token": {"access_token": "ya29.secret-two-refreshed", "refresh_token": "1//refresh-two"},
+                "auth_method": "consumer",
+                "id_token_email": "bob123@example.com",
+            }
+            oauth_path.write_text(json.dumps(tok2_refreshed), encoding="utf-8")
+
+            with bridge._USAGE_CACHE_LOCK:
+                bridge._USAGE_CACHE["dummy"] = (time.monotonic(), {"ok": True})
+
+            self.assertTrue(bridge.handle_command("/account use alice", 1, tg, runner, state, lock))
+            self.assertIn("Switched account to `alice` (`alice@example.com`)", tg.messages[-1])
+            with bridge._USAGE_CACHE_LOCK:
+                self.assertNotIn("dummy", bridge._USAGE_CACHE)
+
+            active_data = json.loads(oauth_path.read_text(encoding="utf-8"))
+            self.assertEqual(active_data["id_token_email"], "alice@example.com")
+            self.assertEqual(oauth_path.stat().st_mode & 0o777, 0o600)
+            # Refreshed token for bob was preserved back to bob.json before switching
+            bob_saved = json.loads((accounts_dir / "bob.json").read_text(encoding="utf-8"))
+            self.assertEqual(bob_saved["token"]["access_token"], "ya29.secret-two-refreshed")
+
+            # Toggle via /account switch (alice -> bob -> alice)
+            self.assertTrue(bridge.handle_command("/account switch", 1, tg, runner, state, lock))
+            self.assertIn("Switched account to `bob`", tg.messages[-1])
+            self.assertEqual(json.loads(oauth_path.read_text(encoding="utf-8"))["id_token_email"], "bob123@example.com")
+
+            self.assertTrue(bridge.handle_command("/account switch", 1, tg, runner, state, lock))
+            self.assertIn("Switched account to `alice`", tg.messages[-1])
+            self.assertEqual(json.loads(oauth_path.read_text(encoding="utf-8"))["id_token_email"], "alice@example.com")
+
+            # Shorthand /account <name>
+            self.assertTrue(bridge.handle_command("/account bob", 1, tg, runner, state, lock))
+            self.assertIn("Switched account to `bob`", tg.messages[-1])
+
+            # Blocked while a task is running
+            with runner.proc_lock:
+                runner.busy = True
+            try:
+                self.assertTrue(bridge.handle_command("/account use alice", 1, tg, runner, state, lock))
+                self.assertIn("currently running", tg.messages[-1])
+            finally:
+                with runner.proc_lock:
+                    runner.busy = False
+
+            # /account remove bob leaves active token untouched
+            self.assertTrue(bridge.handle_command("/account remove bob", 1, tg, runner, state, lock))
+            self.assertFalse((accounts_dir / "bob.json").exists())
+            self.assertTrue(oauth_path.is_file())
+
+            all_msgs = "\n".join(tg.messages)
+            for secret in ("ya29.secret-one", "ya29.secret-two", "1//refresh-one", "1//refresh-two"):
+                self.assertNotIn(secret, all_msgs)
+
+    def test_interactive_account_callback_switches_quota_and_context(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            data_dir = tmp / "bridge_data"
+            data_dir.mkdir()
+            bridge.STATE_FILE = data_dir / "state.json"
+
+            agy_data = tmp / "agy_data"
+            db_dir = agy_data / "conversations"
+            db_dir.mkdir(parents=True)
+            os.environ["AGY_DATA_DIR"] = str(agy_data)
+
+            # Create two conversation DBs with distinct context sizes (200k vs 42k)
+            for cid, tok_count in (("conv-alice", 200000), ("conv-bob", 42000)):
+                db_path = db_dir / f"{cid}.db"
+                usage_pb = encode_pb_varint(1, 1532) + encode_pb_varint(2, tok_count) + encode_pb_varint(3, 50)
+                conn = sqlite3.connect(str(db_path))
+                conn.execute("CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, metadata blob)")
+                conn.execute("INSERT INTO steps (idx, step_type, metadata) VALUES (1, 15, ?)", (encode_pb_bytes(9, usage_pb),))
+                conn.commit()
+                conn.close()
+
+            # Fake agy binary returning different quotas based on active antigravity-oauth-token
+            fake_agy = tmp / "fake_per_acct_agy.py"
+            fake_agy.write_text(
+                f"""#!/usr/bin/env python3
+import json
+from pathlib import Path
+oauth = json.loads(Path({str(agy_data / "antigravity-oauth-token")!r}).read_text())
+email = oauth.get("id_token_email", "")
+if "bob" in email:
+    f5, fw = 0.95, 0.80
+else:
+    f5, fw = 0.50, 0.10
+print(json.dumps({{
+    "status": "SUCCESS",
+    "command": {{"name": "usage", "data": {{"groups": [
+        {{"name": "Gemini Models", "buckets": [
+            {{"id": "gemini-5h", "window": "5h", "remaining_fraction": f5}},
+            {{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": fw}},
+        ]}}
+    ]}}}}
+}}))
+""",
+                encoding="utf-8",
+            )
+            fake_agy.chmod(0o755)
+            os.environ["AGY_BIN"] = str(fake_agy)
+
+            oauth_path = agy_data / "antigravity-oauth-token"
+            tok_alice = {
+                "token": {"access_token": "ya29.alice", "refresh_token": "1//alice"},
+                "auth_method": "consumer",
+                "id_token_email": "alice@example.com",
+            }
+            tok_bob = {
+                "token": {"access_token": "ya29.bob", "refresh_token": "1//bob"},
+                "auth_method": "consumer",
+                "id_token_email": "bob123@example.com",
+            }
+
+            tg = FakeTelegram()
+            state: Dict[str, Any] = {
+                "conversation_id": "conv-bob",
+                "workspace": str(tmp),
+                "account_sessions": {
+                    "alice@example.com": {"conversation_id": "conv-alice", "workspace": str(tmp)},
+                    "bob123@example.com": {"conversation_id": "conv-bob", "workspace": str(tmp)},
+                },
+            }
+            lock = threading.Lock()
+            runner = bridge.AgyRunner(tg, state, lock)
+
+            # Save bob, then alice (leaving alice active)
+            oauth_path.write_text(json.dumps(tok_bob), encoding="utf-8")
+            bridge.handle_command("/account save bob", 1, tg, runner, state, lock)
+            oauth_path.write_text(json.dumps(tok_alice), encoding="utf-8")
+            state["conversation_id"] = "conv-alice"
+            bridge.handle_command("/account save alice", 1, tg, runner, state, lock)
+
+            # Open /account panel: alice is ✅, quota 50%/10%, context 200k
+            bridge.handle_command("/account", 1, tg, runner, state, lock)
+            self.assertIn("5h 50% | 1w 10%", tg.messages[-1])
+            self.assertIn("200k tokens", tg.messages[-1])
+            self.assertEqual(tg.markups[-1]["inline_keyboard"][0][0]["text"], "✅ alice · alice@example.com")
+            self.assertEqual(tg.markups[-1]["inline_keyboard"][1][0]["text"], "○ bob · bob123@example.com")
+
+            # Unauthorized callback must be rejected without switching
+            unauth_cb = {
+                "id": "cb-unauth",
+                "from": {"id": 999999},
+                "message": {"chat": {"id": 1}, "message_id": 55},
+                "data": "acct:switch:bob",
+            }
+            bridge.handle_callback_query(unauth_cb, tg, runner, state, lock, {123})
+            self.assertTrue(tg.callback_answers[-1]["show_alert"])
+            self.assertEqual(json.loads(oauth_path.read_text())["id_token_email"], "alice@example.com")
+
+            # Authorized callback clicks bob -> switches OAuth, quota (95%/80%), and context (42k)
+            auth_cb = {
+                "id": "cb-switch-bob",
+                "from": {"id": 123},
+                "message": {"chat": {"id": 1}, "message_id": 55},
+                "data": "acct:switch:bob",
+            }
+            bridge.handle_callback_query(auth_cb, tg, runner, state, lock, {123})
+            self.assertEqual(json.loads(oauth_path.read_text())["id_token_email"], "bob123@example.com")
+            self.assertEqual(state["conversation_id"], "conv-bob")
+            final_panel = tg.edited_panels[-1]
+            self.assertIn("5h 95% | 1w 80%", final_panel["text"])
+            self.assertIn("42k tokens", final_panel["text"])
+            self.assertEqual(final_panel["reply_markup"]["inline_keyboard"][0][0]["text"], "○ alice · alice@example.com")
+            self.assertEqual(final_panel["reply_markup"]["inline_keyboard"][1][0]["text"], "✅ bob · bob123@example.com")
+
+            # Refresh callback works
+            refresh_cb = {
+                "id": "cb-refresh",
+                "from": {"id": 123},
+                "message": {"chat": {"id": 1}, "message_id": 55},
+                "data": "acct:refresh",
+            }
+            bridge.handle_callback_query(refresh_cb, tg, runner, state, lock, {123})
+            self.assertIn("🔄 Refreshing...", tg.callback_answers[-1]["text"])
+
+    def test_edit_message_markup_not_modified_does_not_fallback_to_raw_markdown(self) -> None:
+        client = bridge.TelegramClient("dummy-token")
+        err_stream = io.BytesIO(b"")  # Simulates stream already drained by TelegramClient.call()
+        exc = urllib.error.HTTPError(
+            "https://api.telegram.org/botdummy/editMessageText",
+            400,
+            "Bad Request",
+            {},
+            err_stream,
+        )
+        setattr(
+            exc,
+            "_cached_err_body",
+            '{"ok":false,"error_code":400,"description":"Bad Request: message is not modified"}',
+        )
+        with patch.object(client, "call", side_effect=exc) as mock_call:
+            ok = client.edit_message_markup(1, 42, "👤 **AGY Account**", reply_markup={"inline_keyboard": []})
+            self.assertTrue(ok)
+            mock_call.assert_called_once()
 
     def test_cli_check_mode(self) -> None:
         with tempfile.TemporaryDirectory() as td:
