@@ -164,6 +164,14 @@ python3 -m unittest discover -s tests -v
 
 ---
 
+## 作者信息
+
+- **可夫小子 (Koffu Xu)**
+- X 账号：[@koffuxu](https://x.com/koffuxu)
+- GitHub：[@koffuxu](https://github.com/koffuxu)
+
+---
+
 ## 开源协议
 
 [MIT](LICENSE)

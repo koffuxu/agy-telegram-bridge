@@ -168,6 +168,14 @@ python3 -m unittest discover -s tests -v
 
 ---
 
+## Author
+
+- **Koffu Xu (可夫小子)**
+- X (Twitter): [@koffuxu](https://x.com/koffuxu)
+- GitHub: [@koffuxu](https://github.com/koffuxu)
+
+---
+
 ## License
 
 [MIT](LICENSE)
