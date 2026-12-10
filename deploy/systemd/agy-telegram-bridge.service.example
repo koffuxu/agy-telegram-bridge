@@ -1,0 +1,14 @@
+[Unit]
+Description=Antigravity CLI (agy) Telegram Bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=__PYTHON_BIN__ __BRIDGE_SCRIPT__ --env-file __ENV_FILE__ --data-dir __DATA_DIR__
+Restart=always
+RestartSec=5
+Environment=PATH=__PATH__
+
+[Install]
+WantedBy=default.target

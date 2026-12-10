@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.agy.telegram-bridge</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__PYTHON_BIN__</string>
+        <string>__BRIDGE_SCRIPT__</string>
+        <string>--env-file</string>
+        <string>__ENV_FILE__</string>
+        <string>--data-dir</string>
+        <string>__DATA_DIR__</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>__PATH__</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>__DATA_DIR__/launchd.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>__DATA_DIR__/launchd.err.log</string>
+</dict>
+</plist>
