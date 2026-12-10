@@ -168,10 +168,11 @@ python3 -m unittest discover -s tests -v
 
 ---
 
-## Author
+## Author & Community
 
 - **Koffu Xu (可夫小子)**
 - X (Twitter): [@koffuxu](https://x.com/koffuxu)
+- Telegram Group: [https://t.me/aixgrowth](https://t.me/aixgrowth)
 - GitHub: [@koffuxu](https://github.com/koffuxu)
 
 ---

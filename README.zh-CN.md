@@ -164,10 +164,11 @@ python3 -m unittest discover -s tests -v
 
 ---
 
-## 作者信息
+## 作者与交流
 
 - **可夫小子 (Koffu Xu)**
 - X 账号：[@koffuxu](https://x.com/koffuxu)
+- Telegram 交流群：[https://t.me/aixgrowth](https://t.me/aixgrowth)
 - GitHub：[@koffuxu](https://github.com/koffuxu)
 
 ---
