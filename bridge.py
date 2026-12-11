@@ -26,8 +26,9 @@ import time
 from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 import urllib.error
 import urllib.request
+import uuid
 
-VERSION = "1.1.0"
+VERSION = "1.2.1"
 
 HOME = Path.home()
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -45,6 +46,11 @@ DEFAULT_PROGRESS_DELAY_SECONDS = 15
 DEFAULT_PROGRESS_INTERVAL_SECONDS = 45
 GRACEFUL_KILL_SECONDS = 5.0
 USAGE_CACHE_TTL_SECONDS = 60.0
+MEDIA_GROUP_DEBOUNCE_SECONDS = 1.5
+MAX_INBOX_IMAGE_BYTES = 25 * 1024 * 1024
+MAX_INBOX_FILES = 100
+IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
+MAX_REPLY_TEXT_LEN = 2000
 
 _USAGE_CACHE_LOCK = threading.Lock()
 _USAGE_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
@@ -1198,6 +1204,7 @@ class TelegramClient:
 
     def __init__(self, token: str) -> None:
         self.base_url = f"https://api.telegram.org/bot{token}"
+        self.file_base_url = f"https://api.telegram.org/file/bot{token}"
 
     def call(
         self,
@@ -1268,6 +1275,52 @@ class TelegramClient:
         if not res.get("ok"):
             raise RuntimeError(f"Telegram getUpdates failed: {res}")
         return res.get("result", [])
+
+    def get_file(self, file_id: str, timeout: int = 20) -> Dict[str, Any]:
+        """Resolve a Telegram file_id via Bot API getFile."""
+        res = self.call("getFile", {"file_id": file_id}, timeout=timeout, retries=2)
+        if not res.get("ok"):
+            raise RuntimeError(f"Telegram getFile failed: {res}")
+        return res.get("result") or {}
+
+    def download_file(
+        self,
+        file_path: str,
+        dest: Path,
+        timeout: int = 60,
+        max_bytes: int = MAX_INBOX_IMAGE_BYTES,
+    ) -> Path:
+        """Stream a Telegram file to disk atomically with size limits and redacted errors."""
+        rel_path = str(file_path or "").lstrip("/")
+        if not rel_path:
+            raise ValueError("Empty Telegram file_path")
+        url = f"{self.file_base_url}/{rel_path}"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp_dest = dest.with_name(f".{dest.name}.{uuid.uuid4().hex[:8]}.tmp")
+        req = urllib.request.Request(url, method="GET")
+        total = 0
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                with open(tmp_dest, "wb") as handle:
+                    while True:
+                        chunk = resp.read(64 * 1024)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise ValueError(f"File exceeds {max_bytes} bytes limit")
+                        handle.write(chunk)
+            os.chmod(tmp_dest, 0o600)
+            os.replace(tmp_dest, dest)
+            return dest
+        except Exception as exc:
+            try:
+                if tmp_dest.exists():
+                    tmp_dest.unlink()
+            except OSError:
+                pass
+            sanitized = str(exc).replace(self.file_base_url, "[REDACTED]")
+            raise RuntimeError(f"Telegram file download failed: {sanitized}") from None
 
     def send_chat_action(self, chat_id: int, action: str = "typing") -> None:
         try:
@@ -2669,6 +2722,259 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def get_inbox_dir(data_dir: Optional[Path] = None) -> Path:
+    """Resolve and create local directory for downloaded Telegram images."""
+    raw = os.environ.get("AGY_BRIDGE_INBOX_DIR", "").strip()
+    inbox_dir = Path(raw).expanduser().resolve() if raw else (data_dir or DATA_DIR) / "inbox"
+    inbox_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(inbox_dir, 0o700)
+    except OSError:
+        pass
+    return inbox_dir
+
+
+def prune_inbox_dir(inbox_dir: Path, max_files: int = MAX_INBOX_FILES) -> None:
+    """Keep only the newest `max_files` image files inside `inbox_dir`."""
+    if max_files <= 0 or not inbox_dir.is_dir():
+        return
+    try:
+        files = [
+            p for p in inbox_dir.iterdir()
+            if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in IMAGE_EXTENSIONS
+        ]
+    except OSError:
+        return
+    if len(files) <= max_files:
+        return
+    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    for old_file in files[max_files:]:
+        try:
+            old_file.unlink()
+        except OSError:
+            pass
+
+
+def extract_image_attachment(msg: Dict[str, Any]) -> Optional[Dict[str, str]]:
+    """Extract highest-resolution photo or image document metadata from a Telegram message."""
+    photos = msg.get("photo")
+    if isinstance(photos, list) and photos:
+        valid_photos = [p for p in photos if isinstance(p, dict) and p.get("file_id")]
+        if valid_photos:
+            best = max(
+                valid_photos,
+                key=lambda p: (
+                    int(p.get("file_size") or 0),
+                    int(p.get("width") or 0) * int(p.get("height") or 0),
+                ),
+            )
+            return {
+                "file_id": str(best["file_id"]),
+                "kind": "photo",
+                "default_ext": ".jpg",
+            }
+
+    doc = msg.get("document")
+    if isinstance(doc, dict) and doc.get("file_id"):
+        mime = str(doc.get("mime_type") or "").strip().lower()
+        file_name = str(doc.get("file_name") or "").strip()
+        ext = Path(file_name).suffix.lower() if file_name else ""
+        if mime.startswith("image/") or ext in IMAGE_EXTENSIONS:
+            mime_ext_map = {
+                "image/jpeg": ".jpg",
+                "image/jpg": ".jpg",
+                "image/png": ".png",
+                "image/webp": ".webp",
+                "image/gif": ".gif",
+            }
+            default_ext = ext if ext in IMAGE_EXTENSIONS else mime_ext_map.get(mime, ".png")
+            return {
+                "file_id": str(doc["file_id"]),
+                "kind": "document",
+                "file_name": file_name,
+                "default_ext": default_ext,
+            }
+    return None
+
+
+def download_message_image(
+    tg: TelegramClient,
+    attachment: Dict[str, str],
+    msg_id: int,
+    inbox_dir: Optional[Path] = None,
+) -> Path:
+    """Download a Telegram image attachment to local inbox and prune old files."""
+    target_dir = inbox_dir or get_inbox_dir()
+    file_info = tg.get_file(attachment["file_id"])
+    remote_path = str(file_info.get("file_path") or "").strip()
+    remote_ext = Path(remote_path).suffix.lower() if remote_path else ""
+    ext = remote_ext if remote_ext in IMAGE_EXTENSIONS else attachment.get("default_ext", ".jpg")
+    if ext not in IMAGE_EXTENSIONS:
+        ext = ".jpg"
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    dest = target_dir / f"{stamp}-{int(msg_id)}-{uuid.uuid4().hex[:6]}{ext}"
+    tg.download_file(remote_path, dest)
+    prune_inbox_dir(target_dir)
+    return dest
+
+
+def build_image_prompt(image_paths: List[Path], caption: str = "") -> str:
+    """Build an agy prompt referencing locally saved Telegram images."""
+    count = len(image_paths)
+    lines = [
+        f"用户通过 Telegram 发送了 {count} 张图片，已保存到本地（请先使用 read_file 工具查看以下图片）：",
+    ]
+    for idx, p in enumerate(image_paths, 1):
+        lines.append(f"{idx}. {str(p)}")
+    clean_caption = (caption or "").strip()
+    if clean_caption:
+        lines.append("")
+        lines.append(f"附言：{clean_caption}")
+    else:
+        lines.append("")
+        lines.append("用户未附带文字说明，请先查看以上图片并结合当前上下文回复。")
+    return "\n".join(lines)
+
+
+def extract_reply_context(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Extract quoted/replied message text, snippet quote, and image attachment."""
+    reply = msg.get("reply_to_message")
+    if not isinstance(reply, dict) or not reply:
+        return None
+
+    sender_info = reply.get("from") or {}
+    if sender_info.get("is_bot"):
+        sender = "助手(Bot)"
+    else:
+        sender = str(
+            sender_info.get("first_name")
+            or sender_info.get("username")
+            or "用户"
+        ).strip() or "用户"
+
+    quote_obj = msg.get("quote")
+    quote_text = ""
+    if isinstance(quote_obj, dict):
+        quote_text = str(quote_obj.get("text") or "").strip()
+
+    raw_text = str(reply.get("text") or reply.get("caption") or "").strip()
+    if len(raw_text) > MAX_REPLY_TEXT_LEN:
+        raw_text = raw_text[:MAX_REPLY_TEXT_LEN] + "…"
+
+    attachment = extract_image_attachment(reply)
+    if not quote_text and not raw_text and attachment is None:
+        return None
+
+    return {
+        "msg_id": int(reply.get("message_id") or 0),
+        "sender": sender,
+        "quote_text": quote_text,
+        "text": raw_text,
+        "attachment": attachment,
+    }
+
+
+def format_reply_prefix(
+    reply_ctx: Dict[str, Any],
+    reply_image_path: Optional[Path] = None,
+    reply_image_failed: bool = False,
+) -> str:
+    """Format quoted/replied context into a clear prompt prefix."""
+    lines: List[str] = []
+    sender = reply_ctx.get("sender") or "历史消息"
+    quote_text = (reply_ctx.get("quote_text") or "").strip()
+    text = (reply_ctx.get("text") or "").strip()
+
+    if quote_text:
+        lines.append(f"[引用 {sender} 的片段]：{quote_text}")
+    elif text:
+        lines.append(f"[引用 {sender} 的历史消息]：\n{text}")
+
+    if reply_image_path is not None:
+        lines.append(f"[引用的历史图片]：{str(reply_image_path)}（请先使用 read_file 工具查看）")
+    elif reply_image_failed:
+        lines.append("[引用的历史图片]：图片下载失败，未获取到本地文件。")
+
+    return "\n".join(lines)
+
+
+def build_text_prompt(
+    text: str,
+    reply_ctx: Optional[Dict[str, Any]] = None,
+    reply_image_path: Optional[Path] = None,
+    reply_image_failed: bool = False,
+) -> str:
+    """Combine optional reply context with the user's current text message."""
+    if not reply_ctx:
+        return text
+    prefix = format_reply_prefix(reply_ctx, reply_image_path, reply_image_failed)
+    if not prefix:
+        return text
+    return f"{prefix}\n---\n{text}"
+
+
+class MediaGroupBuffer:
+    """Debounce and merge Telegram media_group_id image albums into a single callback."""
+
+    def __init__(
+        self,
+        on_flush: Any,
+        debounce_seconds: float = MEDIA_GROUP_DEBOUNCE_SECONDS,
+    ) -> None:
+        self._on_flush = on_flush
+        self._debounce_seconds = float(debounce_seconds)
+        self._lock = threading.Lock()
+        self._groups: Dict[Tuple[int, str], List[Dict[str, Any]]] = {}
+        self._timers: Dict[Tuple[int, str], threading.Timer] = {}
+
+    def add(
+        self,
+        chat_id: int,
+        media_group_id: str,
+        msg_id: int,
+        attachment: Dict[str, str],
+        caption: str = "",
+        reply_ctx: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        key = (int(chat_id), str(media_group_id))
+        with self._lock:
+            self._groups.setdefault(key, []).append(
+                {
+                    "msg_id": int(msg_id),
+                    "attachment": attachment,
+                    "caption": (caption or "").strip(),
+                    "reply_ctx": reply_ctx,
+                }
+            )
+            old_timer = self._timers.pop(key, None)
+            if old_timer is not None:
+                old_timer.cancel()
+            timer = threading.Timer(self._debounce_seconds, self._flush_group, args=(key,))
+            timer.daemon = True
+            self._timers[key] = timer
+            timer.start()
+
+    def _flush_group(self, key: Tuple[int, str]) -> None:
+        with self._lock:
+            self._timers.pop(key, None)
+            items = self._groups.pop(key, [])
+        if not items:
+            return
+        items.sort(key=lambda item: item["msg_id"])
+        self._on_flush(key[0], items)
+
+    def flush_all(self) -> None:
+        with self._lock:
+            keys = list(self._groups.keys())
+            for timer in self._timers.values():
+                timer.cancel()
+            self._timers.clear()
+            pending = [(k[0], sorted(self._groups.pop(k, []), key=lambda item: item["msg_id"])) for k in keys]
+        for chat_id, items in pending:
+            if items:
+                self._on_flush(chat_id, items)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     global DATA_DIR, STATE_FILE, LOG_FILE
 
@@ -2708,6 +3014,59 @@ def main(argv: Optional[List[str]] = None) -> int:
     state_lock = threading.Lock()
     runner = AgyRunner(tg, state, state_lock)
 
+    def _download_reply_image(reply_ctx: Optional[Dict[str, Any]]) -> Tuple[Optional[Path], bool]:
+        if not reply_ctx or not reply_ctx.get("attachment"):
+            return None, False
+        try:
+            saved = download_message_image(tg, reply_ctx["attachment"], int(reply_ctx.get("msg_id") or 0))
+            return saved, False
+        except Exception as exc:
+            log.error("Failed to download replied Telegram image msg_id=%s: %s", reply_ctx.get("msg_id"), exc)
+            return None, True
+
+    def _dispatch_images_sync(target_chat_id: int, items: List[Dict[str, Any]]) -> None:
+        paths: List[Path] = []
+        captions: List[str] = []
+        seen_captions: Set[str] = set()
+        first_reply_ctx: Optional[Dict[str, Any]] = None
+        for item in items:
+            cap = (item.get("caption") or "").strip()
+            if cap and cap not in seen_captions:
+                seen_captions.add(cap)
+                captions.append(cap)
+            if first_reply_ctx is None and item.get("reply_ctx"):
+                first_reply_ctx = item["reply_ctx"]
+            try:
+                saved = download_message_image(tg, item["attachment"], int(item["msg_id"]))
+                paths.append(saved)
+            except Exception as exc:
+                log.error("Failed to download Telegram image msg_id=%s: %s", item.get("msg_id"), exc)
+        if not paths:
+            tg.send_message(target_chat_id, "⚠️ 图片下载失败，请稍后重试。")
+            return
+        combined_caption = "\n".join(captions)
+        prompt = build_image_prompt(paths, combined_caption)
+        if first_reply_ctx is not None:
+            reply_img, reply_failed = _download_reply_image(first_reply_ctx)
+            prefix = format_reply_prefix(first_reply_ctx, reply_img, reply_failed)
+            if prefix:
+                prompt = f"{prefix}\n---\n{prompt}"
+        runner.run_prompt(target_chat_id, prompt)
+
+    def _dispatch_images_async(target_chat_id: int, items: List[Dict[str, Any]]) -> None:
+        threading.Thread(
+            target=_dispatch_images_sync,
+            args=(int(target_chat_id), items),
+            daemon=True,
+        ).start()
+
+    def _dispatch_text_sync(target_chat_id: int, msg_text: str, reply_ctx: Optional[Dict[str, Any]]) -> None:
+        reply_img, reply_failed = _download_reply_image(reply_ctx)
+        prompt = build_text_prompt(msg_text, reply_ctx, reply_img, reply_failed)
+        runner.run_prompt(target_chat_id, prompt)
+
+    media_group_buffer = MediaGroupBuffer(on_flush=_dispatch_images_async)
+
     running = True
 
     def handle_sig(signum: int, _frame: Any) -> None:
@@ -2745,14 +3104,42 @@ def main(argv: Optional[List[str]] = None) -> int:
 
                 msg = upd.get("message") or {}
                 text = (msg.get("text") or "").strip()
+                caption = (msg.get("caption") or "").strip()
+                attachment = extract_image_attachment(msg)
                 user_id = (msg.get("from") or {}).get("id")
                 chat_id = (msg.get("chat") or {}).get("id")
 
-                if not text or user_id is None or chat_id is None:
+                if (not text and attachment is None) or user_id is None or chat_id is None:
                     continue
 
                 if int(user_id) not in allowed_ids:
                     log.warning("Unauthorized access attempt from user_id=%s chat_id=%s", user_id, chat_id)
+                    continue
+
+                reply_ctx = extract_reply_context(msg)
+
+                if attachment is not None:
+                    msg_id = int(msg.get("message_id") or upd_id or 0)
+                    media_group_id = str(msg.get("media_group_id") or "").strip()
+                    if media_group_id:
+                        media_group_buffer.add(
+                            int(chat_id),
+                            media_group_id,
+                            msg_id,
+                            attachment,
+                            caption,
+                            reply_ctx=reply_ctx,
+                        )
+                    else:
+                        _dispatch_images_async(
+                            int(chat_id),
+                            [{
+                                "msg_id": msg_id,
+                                "attachment": attachment,
+                                "caption": caption,
+                                "reply_ctx": reply_ctx,
+                            }],
+                        )
                     continue
 
                 if text.lower() == "account":
@@ -2763,8 +3150,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     continue
 
                 threading.Thread(
-                    target=runner.run_prompt,
-                    args=(int(chat_id), text),
+                    target=_dispatch_text_sync,
+                    args=(int(chat_id), text, reply_ctx),
                     daemon=True,
                 ).start()
 
@@ -2775,6 +3162,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             log.error("Polling error: %s", exc)
             time.sleep(5)
 
+    media_group_buffer.flush_all()
     return 0
 
 

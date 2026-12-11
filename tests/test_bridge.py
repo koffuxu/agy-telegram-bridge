@@ -968,6 +968,190 @@ print(json.dumps({{
             self.assertEqual(rc_bad, 1)
             self.assertIn("Check FAILED:", buf_bad.getvalue())
 
+    def test_extract_image_attachment(self):
+        # 1. 多分辨率 photo 选最大
+        msg_photo = {
+            "photo": [
+                {"file_id": "small_id", "width": 90, "height": 90, "file_size": 1200},
+                {"file_id": "large_id", "width": 1280, "height": 720, "file_size": 95000},
+                {"file_id": "mid_id", "width": 320, "height": 180, "file_size": 15000},
+            ]
+        }
+        res_photo = bridge.extract_image_attachment(msg_photo)
+        self.assertIsNotNone(res_photo)
+        self.assertEqual(res_photo["file_id"], "large_id")
+        self.assertEqual(res_photo["kind"], "photo")
+        self.assertEqual(res_photo["default_ext"], ".jpg")
+
+        # 2. PNG 原图 document
+        msg_doc_img = {
+            "document": {
+                "file_id": "doc_png_id",
+                "file_name": "card.png",
+                "mime_type": "image/png",
+            }
+        }
+        res_doc = bridge.extract_image_attachment(msg_doc_img)
+        self.assertIsNotNone(res_doc)
+        self.assertEqual(res_doc["file_id"], "doc_png_id")
+        self.assertEqual(res_doc["kind"], "document")
+        self.assertEqual(res_doc["default_ext"], ".png")
+
+        # 3. 非图片 PDF 忽略 & 纯文本返回 None
+        self.assertIsNone(
+            bridge.extract_image_attachment(
+                {"document": {"file_id": "pdf_id", "file_name": "a.pdf", "mime_type": "application/pdf"}}
+            )
+        )
+        self.assertIsNone(bridge.extract_image_attachment({"text": "hello"}))
+
+    def test_telegram_client_get_file_and_download_file(self):
+        fake_token = "888888888:AAFakeTokenForDownloadTest999"
+        tg = bridge.TelegramClient(fake_token)
+
+        with patch.object(tg, "call", return_value={"ok": True, "result": {"file_path": "photos/file_1.png"}}):
+            info = tg.get_file("file_id_1")
+        self.assertEqual(info["file_path"], "photos/file_1.png")
+
+        class FakeResp:
+            def __init__(self, chunks):
+                self._chunks = list(chunks)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _n):
+                return self._chunks.pop(0) if self._chunks else b""
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dest = Path(tmpdir) / "inbox" / "test.png"
+            with patch.object(bridge.urllib.request, "urlopen", return_value=FakeResp([b"PNG", b"DATA"])):
+                saved = tg.download_file("photos/file_1.png", dest)
+            self.assertEqual(saved, dest)
+            self.assertEqual(dest.read_bytes(), b"PNGDATA")
+            self.assertEqual(dest.stat().st_mode & 0o777, 0o600)
+
+            # 超出大小限制应抛错并清理临时文件
+            over_dest = Path(tmpdir) / "inbox" / "too_big.png"
+            with patch.object(bridge.urllib.request, "urlopen", return_value=FakeResp([b"x" * 20])):
+                with self.assertRaises(RuntimeError) as ctx:
+                    tg.download_file("photos/file_1.png", over_dest, max_bytes=10)
+            self.assertFalse(over_dest.exists())
+            self.assertNotIn(fake_token, str(ctx.exception))
+
+            # URL 错误信息不能泄露 token
+            with patch.object(
+                bridge.urllib.request,
+                "urlopen",
+                side_effect=OSError(f"Failed fetching {tg.file_base_url}/photos/file_1.png"),
+            ):
+                with self.assertRaises(RuntimeError) as ctx2:
+                    tg.download_file("photos/file_1.png", over_dest)
+            self.assertNotIn(fake_token, str(ctx2.exception))
+            self.assertIn("[REDACTED]", str(ctx2.exception))
+
+    def test_build_image_prompt(self):
+        p1 = Path("/tmp/a.jpg")
+        p2 = Path("/tmp/b.png")
+        no_cap = bridge.build_image_prompt([p1])
+        self.assertIn("1 张图片", no_cap)
+        self.assertIn("/tmp/a.jpg", no_cap)
+        self.assertIn("read_file", no_cap)
+        self.assertNotIn("附言：", no_cap)
+
+        with_cap = bridge.build_image_prompt([p1, p2], "看下这两张")
+        self.assertIn("2 张图片", with_cap)
+        self.assertIn("1. /tmp/a.jpg", with_cap)
+        self.assertIn("2. /tmp/b.png", with_cap)
+        self.assertIn("附言：看下这两张", with_cap)
+
+    def test_media_group_buffer_merges_and_sorts(self):
+        flushed = []
+        done = threading.Event()
+
+        def on_flush(chat_id, items):
+            flushed.append((chat_id, items))
+            done.set()
+
+        buf = bridge.MediaGroupBuffer(on_flush=on_flush, debounce_seconds=0.05)
+        reply_ctx = {"msg_id": 88, "sender": "助手(Bot)", "quote_text": "", "text": "旧消息", "attachment": None}
+        # 故意乱序投递 5 张同组图片，仅第 1 张带 caption 和 reply_ctx
+        order = [3, 1, 5, 2, 4]
+        for msg_id in order:
+            buf.add(
+                chat_id=1001,
+                media_group_id="grp_5",
+                msg_id=msg_id,
+                attachment={"file_id": f"fid_{msg_id}", "kind": "photo", "default_ext": ".jpg"},
+                caption="这5张图" if msg_id == 1 else "",
+                reply_ctx=reply_ctx if msg_id == 1 else None,
+            )
+
+        self.assertTrue(done.wait(timeout=2.0))
+        self.assertEqual(len(flushed), 1)
+        chat_id, items = flushed[0]
+        self.assertEqual(chat_id, 1001)
+        self.assertEqual([x["msg_id"] for x in items], [1, 2, 3, 4, 5])
+        self.assertEqual(items[0]["caption"], "这5张图")
+        self.assertEqual(items[0]["reply_ctx"], reply_ctx)
+
+    def test_extract_reply_context_and_prompt(self):
+        # 1. 无引用返回 None
+        self.assertIsNone(bridge.extract_reply_context({"text": "普通消息"}))
+
+        # 2. 引用 Bot 文本 + quote 局部摘录
+        msg_quote = {
+            "text": "我就改这一段",
+            "reply_to_message": {
+                "message_id": 201,
+                "from": {"is_bot": True, "first_name": "MyBot"},
+                "text": "整段长原文...",
+            },
+            "quote": {"text": "局部摘录片段"},
+        }
+        ctx_quote = bridge.extract_reply_context(msg_quote)
+        self.assertIsNotNone(ctx_quote)
+        self.assertEqual(ctx_quote["sender"], "助手(Bot)")
+        self.assertEqual(ctx_quote["quote_text"], "局部摘录片段")
+        prompt_q = bridge.build_text_prompt("我就改这一段", ctx_quote)
+        self.assertIn("[引用 助手(Bot) 的片段]：局部摘录片段", prompt_q)
+        self.assertIn("\n---\n我就改这一段", prompt_q)
+
+        # 3. 引用图片消息（含 caption）
+        msg_img_reply = {
+            "text": "按这张图改",
+            "reply_to_message": {
+                "message_id": 202,
+                "from": {"is_bot": False, "first_name": "Alice"},
+                "caption": "旧图说明",
+                "photo": [{"file_id": "old_img_id", "width": 800, "height": 600, "file_size": 50000}],
+            },
+        }
+        ctx_img = bridge.extract_reply_context(msg_img_reply)
+        self.assertIsNotNone(ctx_img)
+        self.assertEqual(ctx_img["sender"], "Alice")
+        self.assertEqual(ctx_img["attachment"]["file_id"], "old_img_id")
+        prompt_img = bridge.build_text_prompt("按这张图改", ctx_img, reply_image_path=Path("/tmp/old.jpg"))
+        self.assertIn("[引用 Alice 的历史消息]：\n旧图说明", prompt_img)
+        self.assertIn("[引用的历史图片]：/tmp/old.jpg", prompt_img)
+        self.assertIn("\n---\n按这张图改", prompt_img)
+
+        # 4. 超长文本截断
+        long_msg = {
+            "text": "收到",
+            "reply_to_message": {
+                "message_id": 203,
+                "from": {"is_bot": False, "username": "alice"},
+                "text": "x" * (bridge.MAX_REPLY_TEXT_LEN + 50),
+            },
+        }
+        ctx_long = bridge.extract_reply_context(long_msg)
+        self.assertEqual(len(ctx_long["text"]), bridge.MAX_REPLY_TEXT_LEN + 1)
+        self.assertTrue(ctx_long["text"].endswith("…"))
+
 
 if __name__ == "__main__":
     unittest.main()
