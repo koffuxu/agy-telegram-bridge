@@ -1152,6 +1152,107 @@ print(json.dumps({{
         self.assertEqual(len(ctx_long["text"]), bridge.MAX_REPLY_TEXT_LEN + 1)
         self.assertTrue(ctx_long["text"].endswith("…"))
 
+    def test_keyring_payload_encode_decode(self) -> None:
+        sample = {
+            "id_token_email": "alice@example.com",
+            "auth_method": "consumer",
+            "token": {"access_token": "at-1", "refresh_token": "rt-1"},
+        }
+        encoded = bridge._encode_keyring_oauth_payload(sample)
+        self.assertTrue(encoded.startswith(bridge.GO_KEYRING_BASE64_PREFIX))
+        self.assertEqual(bridge._decode_keyring_oauth_payload(encoded), sample)
+
+        plain_json = json.dumps(sample)
+        self.assertEqual(bridge._decode_keyring_oauth_payload(plain_json), sample)
+
+        hex_encoded = encoded.encode("utf-8").hex()
+        self.assertEqual(bridge._decode_keyring_oauth_payload(hex_encoded), sample)
+
+        self.assertIsNone(bridge._decode_keyring_oauth_payload("not-valid-payload"))
+
+    def test_keychain_priority_and_switch_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            agy_dir = root / "agy"
+            acct_dir = root / "accounts"
+            agy_dir.mkdir(parents=True, exist_ok=True)
+            acct_dir.mkdir(parents=True, exist_ok=True)
+
+            alice_stale = {
+                "id_token_email": "alice@example.com",
+                "auth_method": "consumer",
+                "token": {"access_token": "old-at", "refresh_token": "alice-rt"},
+            }
+            alice_fresh = {
+                "id_token_email": "alice@example.com",
+                "auth_method": "consumer",
+                "token": {"access_token": "fresh-at", "refresh_token": "alice-rt"},
+            }
+            bob_data = {
+                "id_token_email": "bob@example.com",
+                "auth_method": "consumer",
+                "token": {"access_token": "bob-at", "refresh_token": "bob-rt"},
+            }
+            (acct_dir / "alice.json").write_text(json.dumps(alice_stale), encoding="utf-8")
+            (acct_dir / "bob.json").write_text(json.dumps(bob_data), encoding="utf-8")
+            # Disk file is out-of-sync (points to bob), while Keychain holds fresh alice.
+            (agy_dir / "antigravity-oauth-token").write_text(json.dumps(bob_data), encoding="utf-8")
+
+            keychain_store = {"value": bridge._encode_keyring_oauth_payload(alice_fresh)}
+            seen_argvs: List[List[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                seen_argvs.append(list(cmd))
+                if "find-generic-password" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=keychain_store["value"] + "\n", stderr="")
+                if "-i" in cmd:
+                    stdin_text = kwargs.get("input") or ""
+                    marker = '-w "'
+                    start = stdin_text.index(marker) + len(marker)
+                    end = stdin_text.rindex('"')
+                    keychain_store["value"] = stdin_text[start:end]
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                raise AssertionError(f"Unexpected command: {cmd}")
+
+            with patch.object(bridge.subprocess, "run", side_effect=fake_run):
+                info = bridge.get_agy_account_info(agy_data_dir=agy_dir, use_keyring=True)
+                self.assertEqual(info["email"], "alice@example.com")
+                self.assertEqual(info["source"], "keyring")
+
+                ok, msg, chosen = bridge.switch_account_profile(
+                    "bob", agy_data_dir=agy_dir, accounts_dir=acct_dir, use_keyring=True
+                )
+                self.assertTrue(ok, msg)
+                self.assertEqual(chosen["email"], "bob@example.com")
+
+            # Verify no secret token leaked into process argv.
+            for argv in seen_argvs:
+                joined = " ".join(argv)
+                self.assertNotIn("bob-at", joined)
+                self.assertNotIn("go-keyring-base64:", joined)
+
+            # Old profile preserved fresh token from Keychain, disk & Keychain updated to bob.
+            saved_alice = json.loads((acct_dir / "alice.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_alice["token"]["access_token"], "fresh-at")
+            disk_after = json.loads((agy_dir / "antigravity-oauth-token").read_text(encoding="utf-8"))
+            self.assertEqual(disk_after["id_token_email"], "bob@example.com")
+            self.assertEqual(bridge._decode_keyring_oauth_payload(keychain_store["value"])["id_token_email"], "bob@example.com")
+
+            # If Keychain write fails, switch must fail and NOT overwrite disk file.
+            def fail_write(cmd, **kwargs):
+                if "-i" in cmd:
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="security: SecKeychainItemModifyAttributesAndData: errSecAuthFailed")
+                return subprocess.CompletedProcess(cmd, 0, stdout=keychain_store["value"] + "\n", stderr="")
+
+            with patch.object(bridge.subprocess, "run", side_effect=fail_write):
+                ok_fail, err_msg, _ = bridge.switch_account_profile(
+                    "alice", agy_data_dir=agy_dir, accounts_dir=acct_dir, use_keyring=True
+                )
+                self.assertFalse(ok_fail)
+                self.assertIn("Keychain update failed", err_msg)
+                disk_still_bob = json.loads((agy_dir / "antigravity-oauth-token").read_text(encoding="utf-8"))
+                self.assertEqual(disk_still_bob["id_token_email"], "bob@example.com")
+
 
 if __name__ == "__main__":
     unittest.main()

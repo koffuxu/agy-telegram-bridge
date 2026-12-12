@@ -7,6 +7,7 @@ cleans up child process groups on abort, and formats Markdown responses for Tele
 """
 
 import argparse
+import base64
 from collections import deque
 from datetime import datetime, timezone
 import html
@@ -28,7 +29,11 @@ import urllib.error
 import urllib.request
 import uuid
 
-VERSION = "1.2.1"
+VERSION = "1.2.2"
+
+AGY_KEYRING_SERVICE = "gemini"
+AGY_KEYRING_ACCOUNT = "antigravity"
+GO_KEYRING_BASE64_PREFIX = "go-keyring-base64:"
 
 HOME = Path.home()
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -287,7 +292,10 @@ def format_reset_time(iso_utc: str) -> str:
 _AUTH_LOG_RE = re.compile(r"applyAuthResult:\s*email=([^,\s]+),\s*authMethod=([^,\s]+)")
 
 
-def get_agy_account_info(agy_data_dir: Optional[Path] = None) -> Dict[str, Any]:
+def get_agy_account_info(
+    agy_data_dir: Optional[Path] = None,
+    use_keyring: Optional[bool] = None,
+) -> Dict[str, Any]:
     """Read current agy login account and configured model without touching secrets."""
     data_dir = agy_data_dir or resolve_agy_data_dir()
     email = ""
@@ -295,19 +303,18 @@ def get_agy_account_info(agy_data_dir: Optional[Path] = None) -> Dict[str, Any]:
     source = ""
     logged_in = False
 
-    oauth_file = data_dir / "antigravity-oauth-token"
-    if oauth_file.is_file():
-        try:
-            oauth_data = json.loads(oauth_file.read_text(encoding="utf-8"))
-            if isinstance(oauth_data, dict):
-                # Never read or expose oauth_data["token"].
-                email = str(oauth_data.get("id_token_email") or "").strip()
-                auth_method = str(oauth_data.get("auth_method") or "").strip()
-                if email or auth_method:
-                    logged_in = True
-                    source = "oauth"
-        except Exception as exc:
-            log.debug("Failed to read oauth token metadata: %s", exc)
+    oauth_data, active_source = _read_active_oauth_data(
+        agy_data_dir=data_dir if agy_data_dir is not None else None,
+        use_keyring=use_keyring,
+        require_token=False,
+    )
+    if oauth_data is not None:
+        # Never read or expose oauth_data["token"].
+        email = str(oauth_data.get("id_token_email") or "").strip()
+        auth_method = str(oauth_data.get("auth_method") or "").strip()
+        if email or auth_method:
+            logged_in = True
+            source = active_source
 
     if not email:
         log_candidates: List[Path] = []
@@ -447,14 +454,8 @@ def _write_secret_json_atomic(path: Path, data: Dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
-def _read_oauth_json(path: Path) -> Optional[Dict[str, Any]]:
-    """Read and validate an antigravity-oauth-token JSON file."""
-    if not path.is_file():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return None
+def _validate_oauth_payload(data: Any) -> Optional[Dict[str, Any]]:
+    """Validate that an OAuth payload has token dict and non-empty id_token_email."""
     if not isinstance(data, dict):
         return None
     if not isinstance(data.get("token"), dict):
@@ -463,6 +464,138 @@ def _read_oauth_json(path: Path) -> Optional[Dict[str, Any]]:
     if not email:
         return None
     return data
+
+
+def _read_oauth_json(path: Path) -> Optional[Dict[str, Any]]:
+    """Read and validate an antigravity-oauth-token JSON file."""
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return _validate_oauth_payload(data)
+
+
+def _should_use_macos_keychain(
+    agy_data_dir: Optional[Path] = None,
+    use_keyring: Optional[bool] = None,
+) -> bool:
+    """Return True when active agy OAuth tokens should sync with macOS Keychain."""
+    if use_keyring is not None:
+        return bool(use_keyring)
+    return (
+        sys.platform == "darwin"
+        and agy_data_dir is None
+        and resolve_agy_data_dir() == (Path.home() / ".gemini" / "antigravity-cli")
+    )
+
+
+def _decode_keyring_oauth_payload(raw: str) -> Optional[Dict[str, Any]]:
+    """Decode macOS Keychain secret (go-keyring-base64, hex, or plain JSON) into OAuth dict."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if not text.startswith("{") and not text.startswith(GO_KEYRING_BASE64_PREFIX):
+        if len(text) % 2 == 0 and all(ch in "0123456789abcdefABCDEF" for ch in text):
+            try:
+                text = bytes.fromhex(text).decode("utf-8")
+            except Exception:
+                return None
+    if text.startswith(GO_KEYRING_BASE64_PREFIX):
+        b64_part = text[len(GO_KEYRING_BASE64_PREFIX):].strip()
+        try:
+            text = base64.b64decode(b64_part).decode("utf-8")
+        except Exception:
+            return None
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        return None
+    return _validate_oauth_payload(parsed)
+
+
+def _encode_keyring_oauth_payload(data: Dict[str, Any]) -> str:
+    """Encode OAuth dict in zalando/go-keyring `go-keyring-base64:` format."""
+    compact = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return GO_KEYRING_BASE64_PREFIX + base64.b64encode(compact).decode("ascii")
+
+
+def _read_macos_keychain_oauth(
+    service: str = AGY_KEYRING_SERVICE,
+    account: str = AGY_KEYRING_ACCOUNT,
+) -> Optional[Dict[str, Any]]:
+    """Read and decode the active agy OAuth payload from macOS Keychain."""
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/security", "find-generic-password", "-s", service, "-a", account, "-w"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+    except Exception as exc:
+        log.debug("Failed to query macOS Keychain for %s/%s: %s", service, account, exc)
+        return None
+    if proc.returncode != 0:
+        return None
+    return _decode_keyring_oauth_payload(proc.stdout)
+
+
+def _write_macos_keychain_oauth(
+    data: Dict[str, Any],
+    service: str = AGY_KEYRING_SERVICE,
+    account: str = AGY_KEYRING_ACCOUNT,
+) -> Tuple[bool, str]:
+    """Update macOS Keychain agy OAuth item via `security -i` stdin (no secret in argv)."""
+    encoded = _encode_keyring_oauth_payload(data)
+    cmd_line = f'add-generic-password -U -s "{service}" -a "{account}" -w "{encoded}"\n'
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/security", "-i"],
+            input=cmd_line,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+    except Exception as exc:
+        return False, f"Failed to run security -i: {type(exc).__name__}"
+
+    stderr_text = (proc.stderr or "").replace(encoded, "<redacted>").strip()
+    if proc.returncode != 0 or "security:" in stderr_text.lower():
+        detail = stderr_text[:200] if stderr_text else f"exit code {proc.returncode}"
+        return False, f"Keychain update failed: {detail}"
+    return True, ""
+
+
+def _read_active_oauth_data(
+    agy_data_dir: Optional[Path] = None,
+    use_keyring: Optional[bool] = None,
+    require_token: bool = True,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Read active OAuth data following agy ChainedAuth priority (Keychain before file)."""
+    if _should_use_macos_keychain(agy_data_dir=agy_data_dir, use_keyring=use_keyring):
+        kr_data = _read_macos_keychain_oauth()
+        if kr_data is not None:
+            return kr_data, "keyring"
+    data_dir = agy_data_dir or resolve_agy_data_dir()
+    oauth_path = data_dir / "antigravity-oauth-token"
+    if require_token:
+        file_data = _read_oauth_json(oauth_path)
+        if file_data is not None:
+            return file_data, "oauth"
+    elif oauth_path.is_file():
+        try:
+            raw = json.loads(oauth_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and (raw.get("id_token_email") or raw.get("auth_method")):
+                return raw, "oauth"
+        except Exception as exc:
+            log.debug("Failed to read oauth token metadata: %s", exc)
+    return None, ""
 
 
 def normalize_account_name(raw: str) -> Optional[str]:
@@ -528,13 +661,12 @@ def save_current_account_profile(
     name: Optional[str] = None,
     agy_data_dir: Optional[Path] = None,
     accounts_dir: Optional[Path] = None,
+    use_keyring: Optional[bool] = None,
 ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
     """Save the currently active agy OAuth token as a named profile."""
-    data_dir = agy_data_dir or resolve_agy_data_dir()
-    oauth_path = data_dir / "antigravity-oauth-token"
-    oauth_data = _read_oauth_json(oauth_path)
+    oauth_data, _ = _read_active_oauth_data(agy_data_dir=agy_data_dir, use_keyring=use_keyring)
     if not oauth_data:
-        return False, "No valid logged-in agy OAuth token file found. Run `agy login` first.", None
+        return False, "No valid logged-in agy OAuth token found. Run `agy login` first.", None
 
     email = str(oauth_data.get("id_token_email") or "").strip()
     auth_method = str(oauth_data.get("auth_method") or "").strip()
@@ -564,6 +696,7 @@ def switch_account_profile(
     target: Optional[str] = None,
     agy_data_dir: Optional[Path] = None,
     accounts_dir: Optional[Path] = None,
+    use_keyring: Optional[bool] = None,
 ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
     """Switch active agy OAuth token to a saved profile (or toggle when target is None)."""
     target_dir = accounts_dir or get_accounts_dir()
@@ -573,7 +706,7 @@ def switch_account_profile(
 
     data_dir = agy_data_dir or resolve_agy_data_dir()
     oauth_path = data_dir / "antigravity-oauth-token"
-    cur_data = _read_oauth_json(oauth_path)
+    cur_data, _ = _read_active_oauth_data(agy_data_dir=agy_data_dir, use_keyring=use_keyring)
     current_email = str((cur_data or {}).get("id_token_email") or "").strip().lower()
 
     chosen: Optional[Dict[str, Any]] = None
@@ -604,6 +737,19 @@ def switch_account_profile(
     chosen_data = _read_oauth_json(Path(chosen["path"]))
     if not chosen_data:
         return False, f"Saved profile `{chosen['name']}` is invalid or unreadable.", None
+
+    if _should_use_macos_keychain(agy_data_dir=agy_data_dir, use_keyring=use_keyring):
+        kr_ok, kr_err = _write_macos_keychain_oauth(chosen_data)
+        if not kr_ok:
+            return False, kr_err, None
+        verify_data = _read_macos_keychain_oauth()
+        verify_email = str((verify_data or {}).get("id_token_email") or "").strip().lower()
+        if verify_email != chosen["email"].strip().lower():
+            return (
+                False,
+                f"Keychain verification mismatch after switch (got `{verify_email or '<empty>'}` instead of `{chosen['email']}`).",
+                None,
+            )
 
     _write_secret_json_atomic(oauth_path, chosen_data)
     with _USAGE_CACHE_LOCK:
