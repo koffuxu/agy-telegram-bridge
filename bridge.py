@@ -29,7 +29,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-VERSION = "1.2.2"
+VERSION = "1.2.3"
 
 AGY_KEYRING_SERVICE = "gemini"
 AGY_KEYRING_ACCOUNT = "antigravity"
@@ -51,6 +51,7 @@ DEFAULT_PROGRESS_DELAY_SECONDS = 15
 DEFAULT_PROGRESS_INTERVAL_SECONDS = 45
 GRACEFUL_KILL_SECONDS = 5.0
 USAGE_CACHE_TTL_SECONDS = 60.0
+MODELS_CACHE_TTL_SECONDS = 300.0
 MEDIA_GROUP_DEBOUNCE_SECONDS = 1.5
 MAX_INBOX_IMAGE_BYTES = 25 * 1024 * 1024
 MAX_INBOX_FILES = 100
@@ -59,10 +60,16 @@ MAX_REPLY_TEXT_LEN = 2000
 
 _USAGE_CACHE_LOCK = threading.Lock()
 _USAGE_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_MODELS_CACHE_LOCK = threading.Lock()
+_MODELS_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_MODEL_LINE_RE = re.compile(r"^([a-zA-Z0-9][a-zA-Z0-9._:-]+)(?:\t|\s{2,})(.+?)\s*$")
 
 BOT_COMMANDS: List[Dict[str, str]] = [
     {"command": "status", "description": "Show session, account, quota, context & task status"},
     {"command": "account", "description": "View, save, or switch agy accounts"},
+    {"command": "model", "description": "View or switch the active agy model"},
     {"command": "usage", "description": "Show 5-hour and weekly remaining quota"},
     {"command": "context", "description": "Show current conversation context size"},
     {"command": "new", "description": "Start a new conversation"},
@@ -419,16 +426,234 @@ def format_account_detail(
     return "\n".join(lines)
 
 
-def format_model_summary(info: Dict[str, Any], runtime_model: str = "") -> str:
-    """Format a compact single-line model summary for /status."""
-    model = (runtime_model or str(info.get("model") or "")).strip()
+def format_model_summary(
+    info: Dict[str, Any],
+    runtime_model: str = "",
+    state_model: str = "",
+    state_model_label: str = "",
+) -> str:
+    """Format a compact single-line model summary for /status and /account."""
+    rt = str(runtime_model or "").strip()
+    if rt:
+        orch = info.get("orchestrator") or {}
+        if orch and "orchestrator" in rt.lower():
+            parts = [f"{k}: {v}" for k, v in orch.items()]
+            return f"{rt} [{', '.join(parts)}]"
+        return rt
+
+    override = str(state_model or "").strip()
+    if override:
+        display = str(state_model_label or "").strip() or override
+        orch = info.get("orchestrator") or {}
+        if orch and "orchestrator" in display.lower():
+            parts = [f"{k}: {v}" for k, v in orch.items()]
+            return f"{display} [{', '.join(parts)}] (override)"
+        return f"{display} (override)"
+
+    model = str(info.get("model") or "").strip()
     if not model:
         return "N/A"
     orch = info.get("orchestrator") or {}
-    if orch and (not runtime_model or "orchestrator" in model.lower()):
+    if orch and "orchestrator" in model.lower():
         parts = [f"{k}: {v}" for k, v in orch.items()]
         return f"{model} [{', '.join(parts)}]"
     return model
+
+
+def parse_agy_models_output(raw_text: str) -> List[Dict[str, str]]:
+    """Parse `agy models` stdout into ordered unique {'id', 'label'} entries."""
+    models: List[Dict[str, str]] = []
+    seen: Set[str] = set()
+    for raw_line in str(raw_text or "").splitlines():
+        # Discard terminal spinner updates separated by '\r'.
+        line = raw_line.rsplit("\r", 1)[-1]
+        line = _ANSI_ESCAPE_RE.sub("", line).strip()
+        if not line:
+            continue
+        match = _MODEL_LINE_RE.match(line)
+        if not match:
+            continue
+        model_id = match.group(1).strip()
+        label = match.group(2).strip()
+        key = model_id.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        models.append({"id": model_id, "label": label})
+    return models
+
+
+def get_agy_models(
+    agy_bin: Optional[str] = None,
+    force_refresh: bool = False,
+    timeout: int = 15,
+) -> Dict[str, Any]:
+    """Fetch available models via `agy models` with short in-memory caching."""
+    bin_path = agy_bin or resolve_agy_bin()
+    cache_key = str(bin_path)
+    now = time.monotonic()
+
+    if not force_refresh:
+        with _MODELS_CACHE_LOCK:
+            cached = _MODELS_CACHE.get(cache_key)
+            if cached and (now - cached[0]) < MODELS_CACHE_TTL_SECONDS:
+                return {"ok": cached[1]["ok"], "models": list(cached[1].get("models") or []), "fetched_at": cached[1].get("fetched_at"), "error": cached[1].get("error", "")}
+
+    try:
+        proc = subprocess.run(
+            [bin_path, "models"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": f"agy models timed out after {timeout}s", "models": []}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "models": []}
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
+        return {"ok": False, "error": err[:300], "models": []}
+
+    models = parse_agy_models_output(proc.stdout or "")
+    if not models:
+        return {"ok": False, "error": "No models returned by agy models", "models": []}
+
+    result: Dict[str, Any] = {
+        "ok": True,
+        "models": models,
+        "fetched_at": time.time(),
+    }
+    with _MODELS_CACHE_LOCK:
+        _MODELS_CACHE[cache_key] = (time.monotonic(), result)
+    return {"ok": True, "models": list(models), "fetched_at": result["fetched_at"]}
+
+
+def find_agy_model(
+    query: str,
+    models: List[Dict[str, str]],
+) -> Tuple[Optional[Dict[str, str]], List[Dict[str, str]]]:
+    """Match a model by exact ID, exact label, or multi-token substring match."""
+    q = str(query or "").strip().lower()
+    if not q or not models:
+        return None, []
+
+    for m in models:
+        if m["id"].lower() == q:
+            return m, [m]
+    for m in models:
+        if m["label"].lower() == q:
+            return m, [m]
+
+    tokens = [t for t in q.split() if t]
+    matches = [
+        m for m in models
+        if all(tok in m["id"].lower() or tok in m["label"].lower() for tok in tokens)
+    ]
+    if len(matches) == 1:
+        return matches[0], matches
+    return None, matches
+
+
+def resolve_effective_model(
+    state: Dict[str, Any],
+    account_info: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, str, str]:
+    """Return (model_id_or_name, display_label, source) for active agy execution."""
+    override_id = str(state.get("model") or "").strip()
+    if override_id:
+        override_label = str(state.get("model_label") or "").strip() or override_id
+        return override_id, override_label, "override"
+
+    env_model = os.environ.get("AGY_MODEL", "").strip()
+    if env_model:
+        return env_model, env_model, "env"
+
+    default_model = str((account_info or {}).get("model") or "").strip()
+    if default_model:
+        return default_model, default_model, "default"
+
+    return "", "N/A", "none"
+
+
+def build_model_panel(
+    state: Dict[str, Any],
+    state_lock: threading.Lock,
+    force_refresh: bool = False,
+    status_note: str = "",
+    agy_data_dir: Optional[Path] = None,
+    agy_bin: Optional[str] = None,
+) -> Tuple[str, Dict[str, Any]]:
+    """Build interactive /model panel text and inline_keyboard markup."""
+    info = get_agy_account_info(agy_data_dir)
+    with state_lock:
+        state_copy = dict(state)
+
+    eff_id, eff_label, eff_source = resolve_effective_model(state_copy, info)
+    default_model = str(info.get("model") or "").strip() or "N/A"
+    models_res = get_agy_models(agy_bin=agy_bin, force_refresh=force_refresh)
+    models = models_res.get("models") or []
+
+    # Match effective model against fetched catalog so both id and label highlight cleanly.
+    matched_active_id = ""
+    if eff_id and models:
+        hit, _ = find_agy_model(eff_id, models)
+        if not hit and eff_label and eff_label != eff_id:
+            hit, _ = find_agy_model(eff_label, models)
+        if hit:
+            matched_active_id = hit["id"].lower()
+
+    lines = ["🤖 **AGY Model**"]
+    if status_note:
+        lines.append(status_note)
+    lines.append("")
+    if eff_source == "override":
+        lines.append(f"• **Active**: `{eff_label}` (`{eff_id}`, bridge override)")
+    elif eff_source == "env":
+        lines.append(f"• **Active**: `{eff_label}` (from `AGY_MODEL` env)")
+    elif eff_source == "default":
+        lines.append(f"• **Active**: `{eff_label}` (from `agy` settings)")
+    else:
+        lines.append("• **Active**: `N/A`")
+    lines.append(f"• **CLI default**: `{default_model}`")
+
+    rows: List[List[Dict[str, str]]] = []
+    if models_res.get("ok") and models:
+        cur_row: List[Dict[str, str]] = []
+        for m in models:
+            mid = m["id"]
+            label = m["label"] or mid
+            cb_data = f"mdl:set:{mid}"
+            if len(cb_data.encode("utf-8")) > 64:
+                continue
+            is_active = bool(
+                (matched_active_id and mid.lower() == matched_active_id)
+                or (eff_id and mid.lower() == eff_id.lower())
+                or (eff_label and label.lower() == eff_label.lower())
+            )
+            prefix = "✅ " if is_active else "○ "
+            cur_row.append({"text": f"{prefix}{label}", "callback_data": cb_data})
+            if len(cur_row) == 2:
+                rows.append(cur_row)
+                cur_row = []
+        if cur_row:
+            rows.append(cur_row)
+    else:
+        err = models_res.get("error") or "unavailable"
+        lines.append(f"⚠️ Failed to fetch model list: `{err}`")
+
+    action_row: List[Dict[str, str]] = []
+    if state_copy.get("model"):
+        action_row.append({"text": "↩️ Reset default", "callback_data": "mdl:reset"})
+    action_row.append({"text": "🔄 Refresh", "callback_data": "mdl:refresh"})
+    rows.append(action_row)
+
+    lines.append("")
+    lines.append("Tap a button below to switch model, or run `/model <name|id>` / `/model reset`.")
+    return "\n".join(lines), {"inline_keyboard": rows}
 
 
 _ACCOUNT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
@@ -867,12 +1092,18 @@ def build_account_panel(
     with state_lock:
         conv_id = str(state.get("conversation_id") or "")
         ws = str(state.get("workspace") or get_default_workspace())
+        state_model = str(state.get("model") or "")
+        state_model_label = str(state.get("model_label") or "")
         state_copy = dict(state)
 
     ctx_summary = format_context_summary(
         get_conversation_context_info(conv_id, state=state_copy, agy_data_dir=agy_data_dir)
     )
-    model_summary = format_model_summary(info)
+    model_summary = format_model_summary(
+        info,
+        state_model=state_model,
+        state_model_label=state_model_label,
+    )
     if include_quota:
         quota_lines = format_usage_summary(get_agy_usage(force_refresh=force_refresh_quota))
     else:
@@ -1962,8 +2193,13 @@ def _describe_step_update(payload: Dict[str, Any]) -> Tuple[str, bool]:
     return "Working...", False
 
 
-def build_agy_command(prompt: str, conv_id: str, agy_bin: Optional[str] = None) -> List[str]:
-    """Build the `agy` CLI invocation from environment configuration."""
+def build_agy_command(
+    prompt: str,
+    conv_id: str,
+    agy_bin: Optional[str] = None,
+    model: Optional[str] = None,
+) -> List[str]:
+    """Build the `agy` CLI invocation from environment and runtime state configuration."""
     cmd = [
         agy_bin or resolve_agy_bin(),
         "-p",
@@ -1976,9 +2212,9 @@ def build_agy_command(prompt: str, conv_id: str, agy_bin: Optional[str] = None) 
     if get_env_bool("AGY_SANDBOX", False):
         cmd.append("--sandbox")
 
-    model = os.environ.get("AGY_MODEL", "").strip()
-    if model:
-        cmd.extend(["--model", model])
+    effective_model = (model if model is not None else os.environ.get("AGY_MODEL", "")).strip()
+    if effective_model:
+        cmd.extend(["--model", effective_model])
 
     effort = os.environ.get("AGY_EFFORT", "").strip()
     if effort:
@@ -2083,6 +2319,7 @@ class AgyRunner:
             with self.state_lock:
                 conv_id = self.state.get("conversation_id") or ""
                 workspace = self.state.get("workspace") or get_default_workspace()
+                selected_model = str(self.state.get("model") or "").strip()
 
             with self.proc_lock:
                 self.task_info = {
@@ -2096,9 +2333,15 @@ class AgyRunner:
                     "pid": None,
                 }
 
-            cmd = build_agy_command(prompt, conv_id)
+            cmd = build_agy_command(prompt, conv_id, model=selected_model or None)
 
-            log.info("Running agy in %s (conv=%s): %s", workspace, conv_id or "<new>", prompt[:120])
+            log.info(
+                "Running agy in %s (conv=%s, model=%s): %s",
+                workspace,
+                conv_id or "<new>",
+                selected_model or "<default>",
+                prompt[:120],
+            )
             proc = subprocess.Popen(
                 cmd,
                 cwd=workspace,
@@ -2410,6 +2653,7 @@ def handle_command(
             "Commands:\n"
             "/status - Show session, account, quota, context & task status\n"
             "/account [save|use|switch|remove] - View, save, or switch agy accounts\n"
+            "/model [name|reset] - View or switch the active agy model\n"
             "/usage - Show 5-hour and weekly remaining quota\n"
             "/context - Show current conversation context size\n"
             "/new - Start a new conversation\n"
@@ -2427,6 +2671,8 @@ def handle_command(
             raw_conv_id = str(state.get("conversation_id") or "")
             ws = state.get("workspace") or get_default_workspace()
             idle_t, max_t = resolve_timeouts(state)
+            state_model = str(state.get("model") or "")
+            state_model_label = str(state.get("model_label") or "")
             state_copy = dict(state)
         snap = runner.get_status_snapshot()
         account_info = get_agy_account_info()
@@ -2434,6 +2680,8 @@ def handle_command(
         model_summary = format_model_summary(
             account_info,
             runtime_model=str((snap.get("model") if snap else "") or ""),
+            state_model=state_model,
+            state_model_label=state_model_label,
         )
         active_conv_id = str((snap.get("conv_id") if snap else "") or raw_conv_id)
         ctx_summary = format_context_summary(get_conversation_context_info(active_conv_id, state=state_copy))
@@ -2467,6 +2715,77 @@ def handle_command(
                 f"Timeouts: idle {format_duration(idle_t, True)} / max {format_duration(max_t, True)}"
             )
         tg.send_message(chat_id, msg)
+        return True
+
+    if cmd == "/model":
+        if not arg or arg.lower() in ("list", "refresh"):
+            tg.send_chat_action(chat_id, "typing")
+            panel_text, panel_markup = build_model_panel(
+                state,
+                state_lock,
+                force_refresh=(arg.lower() == "refresh"),
+            )
+            tg.send_message(chat_id, panel_text, reply_markup=panel_markup)
+            return True
+
+        if arg.lower() in ("reset", "default", "auto", "clear"):
+            if runner.is_busy():
+                tg.send_message(
+                    chat_id,
+                    "⏳ A task is currently running. Wait for it to finish or send /cancel before switching models.",
+                )
+                return True
+            with state_lock:
+                state.pop("model", None)
+                state.pop("model_label", None)
+                save_state(state)
+            panel_text, panel_markup = build_model_panel(
+                state,
+                state_lock,
+                force_refresh=False,
+                status_note="↩️ Reset to default model.",
+            )
+            tg.send_message(chat_id, panel_text, reply_markup=panel_markup)
+            return True
+
+        if runner.is_busy():
+            tg.send_message(
+                chat_id,
+                "⏳ A task is currently running. Wait for it to finish or send /cancel before switching models.",
+            )
+            return True
+
+        tg.send_chat_action(chat_id, "typing")
+        models_res = get_agy_models(force_refresh=False)
+        if not models_res.get("ok"):
+            tg.send_message(chat_id, f"❌ Failed to query models: {models_res.get('error') or 'unknown error'}")
+            return True
+
+        models = models_res.get("models") or []
+        chosen_model, candidates = find_agy_model(arg, models)
+        if chosen_model:
+            with state_lock:
+                state["model"] = chosen_model["id"]
+                state["model_label"] = chosen_model["label"]
+                save_state(state)
+            panel_text, panel_markup = build_model_panel(
+                state,
+                state_lock,
+                force_refresh=False,
+                status_note=f"✅ Switched model to `{chosen_model['label']}` (`{chosen_model['id']}`).",
+            )
+            tg.send_message(chat_id, panel_text, reply_markup=panel_markup)
+            return True
+
+        if candidates:
+            cand_lines = "\n".join(f"- `{c['id']}` ({c['label']})" for c in candidates[:10])
+            tg.send_message(
+                chat_id,
+                f"Multiple models match `{arg}`:\n{cand_lines}\n\nSpecify a more exact ID or tap a button in `/model`.",
+            )
+            return True
+
+        tg.send_message(chat_id, f"❌ Model `{arg}` not found. Run `/model` to view available models.")
         return True
 
     if cmd in ("/account", "/whoami"):
@@ -2710,6 +3029,94 @@ def handle_callback_query(
         log.warning("Unauthorized callback_query from user_id=%s chat_id=%s", user_id, chat_id)
         if cb_id:
             tg.answer_callback_query(cb_id, "Unauthorized", show_alert=True)
+        return True
+
+    if data.startswith("mdl:"):
+        if chat_id is None or message_id is None:
+            if cb_id:
+                tg.answer_callback_query(cb_id)
+            return True
+
+        cid = int(chat_id)
+        mid = int(message_id)
+
+        if data == "mdl:refresh":
+            if cb_id:
+                tg.answer_callback_query(cb_id, "🔄 Refreshing models...")
+            panel_text, panel_markup = build_model_panel(
+                state,
+                state_lock,
+                force_refresh=True,
+            )
+            tg.edit_message_markup(cid, mid, panel_text, reply_markup=panel_markup)
+            return True
+
+        if data == "mdl:reset":
+            if runner.is_busy():
+                if cb_id:
+                    tg.answer_callback_query(
+                        cb_id,
+                        "⏳ A task is currently running. Wait or send /cancel first.",
+                        show_alert=True,
+                    )
+                return True
+            with state_lock:
+                state.pop("model", None)
+                state.pop("model_label", None)
+                save_state(state)
+            if cb_id:
+                tg.answer_callback_query(cb_id, "↩️ Reset to default model")
+            panel_text, panel_markup = build_model_panel(
+                state,
+                state_lock,
+                force_refresh=False,
+                status_note="↩️ Reset to default model.",
+            )
+            tg.edit_message_markup(cid, mid, panel_text, reply_markup=panel_markup)
+            return True
+
+        if data.startswith("mdl:set:"):
+            target_id = data[len("mdl:set:"):].strip()
+            if runner.is_busy():
+                if cb_id:
+                    tg.answer_callback_query(
+                        cb_id,
+                        "⏳ A task is currently running. Wait or send /cancel first.",
+                        show_alert=True,
+                    )
+                return True
+
+            models_res = get_agy_models(force_refresh=False)
+            models = models_res.get("models") or []
+            chosen_model, _ = find_agy_model(target_id, models)
+            if not chosen_model:
+                if cb_id:
+                    tg.answer_callback_query(cb_id, f"❌ Model `{target_id}` unavailable", show_alert=True)
+                return True
+
+            with state_lock:
+                current_override = str(state.get("model") or "").strip().lower()
+                if current_override == chosen_model["id"].lower():
+                    if cb_id:
+                        tg.answer_callback_query(cb_id, f"✅ Already using {chosen_model['label']}")
+                    return True
+                state["model"] = chosen_model["id"]
+                state["model_label"] = chosen_model["label"]
+                save_state(state)
+
+            if cb_id:
+                tg.answer_callback_query(cb_id, f"✅ Switched to {chosen_model['label']}")
+            panel_text, panel_markup = build_model_panel(
+                state,
+                state_lock,
+                force_refresh=False,
+                status_note=f"✅ Switched model to `{chosen_model['label']}` (`{chosen_model['id']}`).",
+            )
+            tg.edit_message_markup(cid, mid, panel_text, reply_markup=panel_markup)
+            return True
+
+        if cb_id:
+            tg.answer_callback_query(cb_id)
         return True
 
     if not data.startswith("acct:"):

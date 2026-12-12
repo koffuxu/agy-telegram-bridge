@@ -1253,6 +1253,127 @@ print(json.dumps({{
                 disk_still_bob = json.loads((agy_dir / "antigravity-oauth-token").read_text(encoding="utf-8"))
                 self.assertEqual(disk_still_bob["id_token_email"], "bob@example.com")
 
+    def test_parse_agy_models_output_with_spinner_and_ansi(self) -> None:
+        raw = (
+            "\r\x1b[2K⠋ Fetching available models...\r"
+            "\x1b[2K⠙ Fetching available models...\r"
+            "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+            "\x1b[32mgemini-pro-orchestrator-neon\x1b[0m   Orchestrator (Neon)\n"
+            "claude-opus-5-5-high           Claude Opus 5.5 (High)\n"
+            "claude-opus-5-5-high           Claude Opus 5.5 (High)\n"
+        )
+        parsed = bridge.parse_agy_models_output(raw)
+        self.assertEqual(
+            parsed,
+            [
+                {"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)"},
+                {"id": "gemini-pro-orchestrator-neon", "label": "Orchestrator (Neon)"},
+                {"id": "claude-opus-5-5-high", "label": "Claude Opus 5.5 (High)"},
+            ],
+        )
+
+    def test_model_command_and_callback_switch_reset_and_command_build(self) -> None:
+        self.assertIn("model", [c["command"] for c in bridge.BOT_COMMANDS])
+
+        fake_models = {
+            "ok": True,
+            "models": [
+                {"id": "gemini-pro-orchestrator-neon", "label": "Orchestrator (Neon)"},
+                {"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)"},
+                {"id": "claude-opus-5-5-high", "label": "Claude Opus 5.5 (High)"},
+            ],
+        }
+        fake_acct = {
+            "logged_in": True,
+            "email": "alice@example.com",
+            "auth_method": "consumer",
+            "model": "Orchestrator (Neon)",
+            "orchestrator": {"planner": "Gemini 4 Neon (High)"},
+            "source": "oauth",
+        }
+        fake_usage = {"ok": True, "groups": []}
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_file = root / "state.json"
+            state = {
+                "offset": 0,
+                "conversation_id": "conv-m1",
+                "workspace": str(root),
+            }
+            state_lock = threading.Lock()
+            tg = FakeTelegram()
+            runner = bridge.AgyRunner(tg, state, state_lock)
+
+            with patch.object(bridge, "STATE_FILE", state_file), \
+                 patch.object(bridge, "get_agy_models", return_value=fake_models), \
+                 patch.object(bridge, "get_agy_account_info", return_value=fake_acct), \
+                 patch.object(bridge, "get_agy_usage", return_value=fake_usage):
+
+                # 1. /model opens interactive panel
+                self.assertTrue(bridge.handle_command("/model", 100, tg, runner, state, state_lock))
+                self.assertIn("AGY Model", tg.messages[-1])
+                self.assertIn("Orchestrator (Neon)", tg.messages[-1])
+                markup = tg.markups[-1]
+                self.assertIsNotNone(markup)
+                cb_datas = [btn["callback_data"] for row in markup["inline_keyboard"] for btn in row]
+                self.assertIn("mdl:set:claude-opus-5-5-high", cb_datas)
+                self.assertIn("mdl:refresh", cb_datas)
+                for cb in cb_datas:
+                    self.assertLessEqual(len(cb.encode("utf-8")), 64)
+
+                # 2. Fuzzy switch via `/model opus high`
+                self.assertTrue(bridge.handle_command("/model opus high", 100, tg, runner, state, state_lock))
+                self.assertEqual(state["model"], "claude-opus-5-5-high")
+                self.assertEqual(state["model_label"], "Claude Opus 5.5 (High)")
+                saved = json.loads(state_file.read_text(encoding="utf-8"))
+                self.assertEqual(saved["model"], "claude-opus-5-5-high")
+
+                # Verify CLI command uses selected model
+                cmd = bridge.build_agy_command("hello", "conv-m1", agy_bin="agy", model=state["model"])
+                self.assertIn("--model", cmd)
+                self.assertEqual(cmd[cmd.index("--model") + 1], "claude-opus-5-5-high")
+
+                # Verify /status reflects model override
+                self.assertTrue(bridge.handle_command("/status", 100, tg, runner, state, state_lock))
+                self.assertIn("Model: Claude Opus 5.5 (High) (override)", tg.messages[-1])
+
+                # 3. Inline callback switch to gemini-4-neon-high
+                cb_set = {
+                    "id": "cb-m1",
+                    "from": {"id": 1},
+                    "message": {"chat": {"id": 100}, "message_id": 55},
+                    "data": "mdl:set:gemini-4-neon-high",
+                }
+                self.assertTrue(bridge.handle_callback_query(cb_set, tg, runner, state, state_lock, {1}))
+                self.assertEqual(state["model"], "gemini-4-neon-high")
+                self.assertIn("Gemini 4 Neon (High)", tg.edited_panels[-1]["text"])
+
+                # 4. Busy guard rejects model switch while task is running
+                with runner.proc_lock:
+                    runner.busy = True
+                cb_busy = {
+                    "id": "cb-m2",
+                    "from": {"id": 1},
+                    "message": {"chat": {"id": 100}, "message_id": 55},
+                    "data": "mdl:reset",
+                }
+                self.assertTrue(bridge.handle_callback_query(cb_busy, tg, runner, state, state_lock, {1}))
+                self.assertEqual(state["model"], "gemini-4-neon-high")
+                with runner.proc_lock:
+                    runner.busy = False
+
+                # 5. Reset via callback restores default
+                cb_reset = {
+                    "id": "cb-m3",
+                    "from": {"id": 1},
+                    "message": {"chat": {"id": 100}, "message_id": 55},
+                    "data": "mdl:reset",
+                }
+                self.assertTrue(bridge.handle_callback_query(cb_reset, tg, runner, state, state_lock, {1}))
+                self.assertNotIn("model", state)
+                self.assertIn("Reset to default model", tg.edited_panels[-1]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()
